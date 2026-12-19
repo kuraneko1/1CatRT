@@ -24,10 +24,11 @@ namespace onecat::comm {
 // (zero host loop!).
 inline constexpr size_t kOneShotMaxElems = 131072;
 inline constexpr size_t kStageSlotBytes = 16u * 1024u * 1024u;  // 16 MiB per slot
-// PCIe peer-copy allreduce mirror (single 64 MiB VRAM slot per rank): used
-// only for large prefill collectives when peer access is available but native
-// P2P atomics are not (PCIe PHB topology).
-inline constexpr size_t kP2PMirrorBytes = 64u * 1024u * 1024u;
+// PCIe peer-copy allreduce mirror: two 32 MiB VRAM slots per rank (same 64 MiB
+// total footprint as the previous single slot). Double-buffering removes the
+// post-reduce gather barrier, which dominates medium decode allreduces.
+inline constexpr size_t kP2PMirrorBytes = 32u * 1024u * 1024u;
+inline constexpr int kP2PMirrorSlots = 2;
 // Zero-barrier 1-stage sentinel-push capacity for fused decode/verify AR+RMSNorm
 // (256 * 5120 = 512 * 2560 = 1,310,720 FP16 elems = 2.5 MiB per peer channel;
 // covers Qwen3.8-27B M<=256 and Qwen4/Flash-Next M<=512 with ~20 MiB/GPU total).
@@ -73,7 +74,7 @@ inline constexpr int kAgLlThreads = 256;
 struct P2PDevTable {
   void* stage_in[2][kMaxP2PRanks];
   void* stage_out[2][kMaxP2PRanks];
-  void* p2p_mirror[kMaxP2PRanks];
+  void* p2p_mirror[2][kMaxP2PRanks];
   void* push_buf[2][kMaxP2PRanks];
   void* pair_buf[2][kMaxP2PRanks];
   uint4* ll_ar_buf[2][kMaxP2PRanks];
@@ -135,7 +136,7 @@ struct P2PGroup {
   // Per-rank on-device NVLink P2P buffers & synchronization flags.
   void* stage_in[2][kMaxP2PRanks] = {};
   void* stage_out[2][kMaxP2PRanks] = {};
-  void* p2p_mirror[kMaxP2PRanks] = {};
+  void* p2p_mirror[2][kMaxP2PRanks] = {};
   void* push_buf[2][kMaxP2PRanks] = {};
   void* pair_buf[2][kMaxP2PRanks] = {};
   uint4* ll_ar_buf[2][kMaxP2PRanks] = {};
@@ -223,7 +224,8 @@ struct P2PGroup {
         if (fallback_done_ev[s][r])
           (void)cudaEventDestroy(fallback_done_ev[s][r]);
       }
-      if (p2p_mirror[r]) (void)cudaFree(p2p_mirror[r]);
+      for (int32_t s = 0; s < 2; ++s)
+        if (p2p_mirror[s][r]) (void)cudaFree(p2p_mirror[s][r]);
       if (local_gen[r]) (void)cudaFree(local_gen[r]);
       if (done_counter[r]) (void)cudaFree(done_counter[r]);
       if (push_gen[r]) (void)cudaFree(push_gen[r]);

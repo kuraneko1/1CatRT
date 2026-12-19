@@ -1192,10 +1192,14 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   // host-mapped RS+AG path's PCIe reads+writes. Keep small/medium messages on
   // the lower-latency host-mapped one-shot/RS+AG paths.
   if (g.host_mapped && g.p2p_mirror_ready && W == 2 && ptrs_vec16 &&
-      (count & 7u) == 0u && total_bytes >= (4u << 20)) {
-    const size_t mirror_elems = onecat::comm::kP2PMirrorBytes / sizeof(__half);
-    const size_t slice_elems = std::min<size_t>(count, mirror_elems);
-    const int blocks = choose_ar_blocks(slice_elems, 8);
+      (count & 7u) == 0u && total_bytes > (256u << 10)) {
+    const size_t slice_bytes =
+        std::min<size_t>(total_bytes, onecat::comm::kP2PMirrorBytes);
+    const int blocks = (slice_bytes <= (1u << 20))    ? 4
+                       : (slice_bytes <= (2u << 20))  ? 8
+                       : (slice_bytes <= (8u << 20))  ? 16
+                       : (slice_bytes <= (16u << 20)) ? 24
+                                                      : 32;
     launch_p2p_allreduce_device_mirror_fp16(
         tbl, send_buf, recv_buf, count, self, blocks, cu_stream);
     ONECAT_CUDA_CHECK(cudaGetLastError());

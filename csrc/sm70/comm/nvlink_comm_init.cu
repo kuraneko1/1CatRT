@@ -1286,8 +1286,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
                                                  cudaEventDisableTiming));
     }
     if (p2p_mirror_ready) {
-      ONECAT_CUDA_CHECK(
-          cudaMalloc(&group->p2p_mirror[r], onecat::comm::kP2PMirrorBytes));
+      for (int32_t s = 0; s < onecat::comm::kP2PMirrorSlots; ++s) {
+        ONECAT_CUDA_CHECK(
+            cudaMalloc(&group->p2p_mirror[s][r], onecat::comm::kP2PMirrorBytes));
+      }
     }
     ONECAT_CUDA_CHECK(cudaMalloc(&group->local_gen[r], sizeof(uint32_t)));
     ONECAT_CUDA_CHECK(cudaMemset(group->local_gen[r], 0, sizeof(uint32_t)));
@@ -1372,8 +1374,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       OnecatStatus st = map_ptr(group->top1x_buf[p], host_tbl.top1x_buf[p]);
       if (st != ONECAT_OK) return st;
     }
-    for (int32_t p = 0; p < world_size; ++p) {
-      host_tbl.p2p_mirror[p] = group->p2p_mirror[p];
+    for (int32_t s = 0; s < onecat::comm::kP2PMirrorSlots; ++s) {
+      for (int32_t p = 0; p < world_size; ++p) {
+        host_tbl.p2p_mirror[s][p] = group->p2p_mirror[s][p];
+      }
     }
     host_tbl.local_gen = group->local_gen[r];
     host_tbl.done_counter = group->done_counter[r];

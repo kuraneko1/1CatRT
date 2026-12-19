@@ -81,10 +81,6 @@ void p2p_allreduce_device_mirror_fp16_kernel(
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   constexpr size_t kChunkElems = kP2PMirrorBytes / sizeof(__half);
   const int peer = self ^ 1;
-  uint4* const peer_mirror =
-      reinterpret_cast<uint4*>(tbl->p2p_mirror[peer]);
-  const uint4* const own_mirror =
-      reinterpret_cast<const uint4*>(tbl->p2p_mirror[self]);
 
   uint32_t cur_gen = ld_global_cv_u32(tbl->local_gen) + 1u;
   for (size_t offset = 0; offset < count; offset += kChunkElems, ++cur_gen) {
@@ -94,6 +90,10 @@ void p2p_allreduce_device_mirror_fp16_kernel(
     const uint4* src_v = reinterpret_cast<const uint4*>(send_buf + offset);
     uint4* dst_v = reinterpret_cast<uint4*>(recv_buf + offset);
     const uint32_t slot = cur_gen & 1u;
+    uint4* const peer_mirror =
+        reinterpret_cast<uint4*>(tbl->p2p_mirror[slot][peer]);
+    const uint4* const own_mirror =
+        reinterpret_cast<const uint4*>(tbl->p2p_mirror[slot][self]);
 
     for (size_t i = tid; i < vec_count; i += stride) {
       peer_mirror[i] = __ldg(src_v + i);
@@ -109,8 +109,6 @@ void p2p_allreduce_device_mirror_fp16_kernel(
       add_u4_to_f8(peer_v, a0, a1, a2, a3, a4, a5, a6, a7);
       dst_v[i] = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
     }
-    p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, WORLD_SIZE,
-                                  cur_gen);
   }
   p2p_commit_generation(tbl, cur_gen - 1u);
 }
