@@ -13,6 +13,7 @@ pub mod gemma4_vit;
 pub mod inkling2_vit;
 pub mod load;
 pub mod mrope;
+pub mod muse_glimmer_vit;
 mod pixtral_preprocess;
 pub mod pixtral_vit;
 pub mod preprocess;
@@ -38,6 +39,12 @@ pub use load::{
     interpolate_pos_embed_fp16,
 };
 pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
+pub use muse_glimmer_vit::{
+    MUSE_GLIMMER_IMAGE_END_TOKEN_ID, MUSE_GLIMMER_IMAGE_START_TOKEN_ID,
+    MUSE_GLIMMER_IMAGE_TOKEN_ID, MUSE_GLIMMER_MAX_IMAGE_TOKENS, MUSE_GLIMMER_MERGE_SIZE,
+    MUSE_GLIMMER_PATCH_SIZE, MuseGlimmerGrid, MuseGlimmerVisionTower, MuseGlimmerVisionWorkspace,
+    plan_muse_glimmer_grid,
+};
 pub use pixtral_vit::{
     PIXTRAL_CLIP_MEAN, PIXTRAL_CLIP_STD, PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,
     PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_TOKEN_ID,
