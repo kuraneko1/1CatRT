@@ -6,6 +6,8 @@
 
 #include <cublasLt.h>
 
+#include "fp16_cublas_lt_bridge.cuh"
+
 #include <mutex>
 #include <unordered_map>
 
@@ -267,15 +269,21 @@ __global__ __launch_bounds__(64, 4) void remap_ids_i32_kernel(
 // k, n).
 // ============================================================================
 
+using onecat::fp16_detail::kLtEpiBias;
+using onecat::fp16_detail::kLtEpiDefault;
+using onecat::fp16_detail::kLtEpiGelu;
+using onecat::fp16_detail::kLtEpiGeluBias;
+
 struct Fp16LtAlgoKey {
   int dev;
   int m_bucket;
   int k;
   int n;
   int has_beta;
+  int epilogue;
   bool operator==(const Fp16LtAlgoKey& o) const {
     return dev == o.dev && m_bucket == o.m_bucket && k == o.k && n == o.n &&
-           has_beta == o.has_beta;
+           has_beta == o.has_beta && epilogue == o.epilogue;
   }
 };
 struct Fp16LtAlgoKeyHash {
@@ -285,6 +293,7 @@ struct Fp16LtAlgoKeyHash {
     h = h * 1315423911ULL ^ static_cast<size_t>(s.k);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.n);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.has_beta);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.epilogue);
     return h;
   }
 };
@@ -294,8 +303,11 @@ struct Fp16LtDescKey {
   int m;
   int k;
   int n;
+  int epilogue;
+  const void* bias;
   bool operator==(const Fp16LtDescKey& o) const {
-    return dev == o.dev && m == o.m && k == o.k && n == o.n;
+    return dev == o.dev && m == o.m && k == o.k && n == o.n &&
+           epilogue == o.epilogue && bias == o.bias;
   }
 };
 struct Fp16LtDescKeyHash {
@@ -304,6 +316,9 @@ struct Fp16LtDescKeyHash {
     h = h * 1315423911ULL ^ static_cast<size_t>(s.m);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.k);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.n);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.epilogue);
+    h = h * 1315423911ULL ^
+        reinterpret_cast<uintptr_t>(s.bias);
     return h;
   }
 };
@@ -334,7 +349,8 @@ static void destroy_fp16_lt_descs(Fp16LtCachedDescs& d) {
   d = Fp16LtCachedDescs{};
 }
 
-static bool create_fp16_lt_descs(int m, int k, int n, Fp16LtCachedDescs& d) {
+static bool create_fp16_lt_descs(int m, int k, int n, int epilogue,
+                                 const void* bias_ptr, Fp16LtCachedDescs& d) {
   d = Fp16LtCachedDescs{};
   if (cublasLtMatmulDescCreate(&d.opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
       CUBLAS_STATUS_SUCCESS) {
@@ -346,6 +362,40 @@ static bool create_fp16_lt_descs(int m, int k, int n, Fp16LtCachedDescs& d) {
                                  sizeof(opT));
   cublasLtMatmulDescSetAttribute(d.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN,
                                  sizeof(opN));
+  if (epilogue != kLtEpiDefault) {
+    cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_DEFAULT;
+    if (epilogue == kLtEpiBias) {
+      ep = CUBLASLT_EPILOGUE_BIAS;
+    } else if (epilogue == kLtEpiGelu) {
+      ep = CUBLASLT_EPILOGUE_GELU;
+    } else if (epilogue == kLtEpiGeluBias) {
+      ep = CUBLASLT_EPILOGUE_GELU_BIAS;
+    }
+    if (cublasLtMatmulDescSetAttribute(d.opDesc,
+                                       CUBLASLT_MATMUL_DESC_EPILOGUE, &ep,
+                                       sizeof(ep)) != CUBLAS_STATUS_SUCCESS) {
+      destroy_fp16_lt_descs(d);
+      return false;
+    }
+    if ((epilogue & kLtEpiBias) != 0) {
+      if (bias_ptr == nullptr ||
+          cublasLtMatmulDescSetAttribute(d.opDesc,
+                                         CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                         &bias_ptr, sizeof(bias_ptr)) !=
+              CUBLAS_STATUS_SUCCESS) {
+        destroy_fp16_lt_descs(d);
+        return false;
+      }
+      cudaDataType_t bdt = CUDA_R_16F;
+      if (cublasLtMatmulDescSetAttribute(d.opDesc,
+                                         CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                                         &bdt, sizeof(bdt)) !=
+          CUBLAS_STATUS_SUCCESS) {
+        destroy_fp16_lt_descs(d);
+        return false;
+      }
+    }
+  }
   if (cublasLtMatrixLayoutCreate(&d.layA, CUDA_R_16F, k, n, k) !=
           CUBLAS_STATUS_SUCCESS ||
       cublasLtMatrixLayoutCreate(&d.layB, CUDA_R_16F, k, m, k) !=
@@ -359,8 +409,9 @@ static bool create_fp16_lt_descs(int m, int k, int n, Fp16LtCachedDescs& d) {
 }
 
 static bool get_fp16_lt_descs_locked(int dev, int m, int k, int n,
+                                     int epilogue, const void* bias_ptr,
                                      Fp16LtCachedDescs& out, bool& transient) {
-  const Fp16LtDescKey key{dev, m, k, n};
+  const Fp16LtDescKey key{dev, m, k, n, epilogue, bias_ptr};
   auto it = g_fp16_lt_desc_cache.find(key);
   if (it != g_fp16_lt_desc_cache.end()) {
     out = it->second;
@@ -368,10 +419,10 @@ static bool get_fp16_lt_descs_locked(int dev, int m, int k, int n,
     return true;
   }
   Fp16LtCachedDescs d{};
-  if (!create_fp16_lt_descs(m, k, n, d)) {
+  if (!create_fp16_lt_descs(m, k, n, epilogue, bias_ptr, d)) {
     return false;
   }
-  if (g_fp16_lt_desc_cache.size() >= 512) {
+  if (g_fp16_lt_desc_cache.size() >= 2048) {
     // Never destroy cached descriptors while sibling TP threads may still use
     // them; return caller-owned transient descriptors instead.
     out = d;
@@ -476,7 +527,8 @@ static bool try_init_batch_invariant_lt_algo(
 static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
                                  int k, float alpha, float beta,
                                  const void* b_ptr, const void* a_ptr,
-                                 void* c_ptr, cudaStream_t stream) {
+                                 void* c_ptr, const void* bias_ptr,
+                                 int epilogue, cudaStream_t stream) {
   cublasLtHandle_t lt = onecat::detail::unwrap_cublaslt(sess);
   size_t raw_ws_bytes = 0;
   void* ws = onecat::detail::unwrap_cublas_ws(sess, &raw_ws_bytes);
@@ -496,10 +548,11 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
                        : (m <= 128) ? 128
                        : (m <= 512) ? 512
                                     : 1024;
-  const Fp16LtAlgoKey algo_key{dev, m_bucket, k, n, has_beta};
+  const Fp16LtAlgoKey algo_key{dev, m_bucket, k, n, has_beta, epilogue};
   {
     std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
-    if (!get_fp16_lt_descs_locked(dev, m, k, n, d, transient_descs)) {
+    if (!get_fp16_lt_descs_locked(dev, m, k, n, epilogue, bias_ptr, d,
+                                  transient_descs)) {
       return false;
     }
     auto it = g_fp16_lt_algo_cache.find(algo_key);
@@ -676,6 +729,19 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
 
 }  // namespace
 
+namespace onecat::fp16_detail {
+
+bool fp16_cublaslt_tn_epilogue(OnecatSession sess, int dev, int n, int m,
+                               int k, float alpha, float beta,
+                               const void* b_ptr, const void* a_ptr,
+                               void* c_ptr, const void* bias_ptr,
+                               int epilogue, cudaStream_t stream) {
+  return try_fp16_cublaslt_tn(sess, dev, n, m, k, alpha, beta, b_ptr, a_ptr,
+                              c_ptr, bias_ptr, epilogue, stream);
+}
+
+}  // namespace onecat::fp16_detail
+
 extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                                          const OnecatGemmFp16Desc* desc,
                                          OnecatStream stream) {
@@ -744,6 +810,7 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
 
   const bool use_fp32_accum = desc->out_fp32 || desc->accumulate_fp32;
   const cudaDataType_t c_type = desc->out_fp32 ? CUDA_R_32F : CUDA_R_16F;
+  bool bias_fused = false;
 
   if (use_fp32_accum) {
     const float alpha = desc->alpha;
@@ -752,9 +819,18 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     const bool use_lt = !desc->out_fp32 && (beta == 0.0f || beta == 1.0f) &&
                         desc->m >= 9 && desc->n >= 8 && desc->k >= 64 &&
                         (desc->n & 7) == 0 && (desc->k & 7) == 0;
-    if (!(use_lt &&
-          try_fp16_cublaslt_tn(sess, cur_dev, desc->n, desc->m, desc->k, alpha,
-                               beta, desc->b, desc->a, desc->c, cu_stream))) {
+    const bool fuse_bias = desc->bias != nullptr && beta == 0.0f;
+    const int lt_epi = fuse_bias ? kLtEpiBias : kLtEpiDefault;
+    const void* lt_bias = fuse_bias ? desc->bias : nullptr;
+    bool lt_ok = false;
+    if (use_lt) {
+      lt_ok = try_fp16_cublaslt_tn(
+          sess, cur_dev, desc->n, desc->m, desc->k, alpha, beta, desc->b,
+          desc->a, desc->c, lt_bias, lt_epi, cu_stream);
+    }
+    if (lt_ok) {
+      bias_fused = fuse_bias;
+    } else {
       cublasStatus_t cb_st =
           cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m,
                        desc->k, &alpha, desc->b, CUDA_R_16F, desc->k, desc->a,
@@ -790,7 +866,7 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     return st;
   }
 
-  if (desc->bias != nullptr) {
+  if (desc->bias != nullptr && !bias_fused) {
     const size_t total = static_cast<size_t>(desc->m) * desc->n;
     const int threads = 256;
     const int blocks = static_cast<int>(

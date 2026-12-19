@@ -6469,6 +6469,11 @@ unsafe extern "C" {
         desc: *const OnecatGemmFp16Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_gelu(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp16Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_gemm_nvfp4(
         sess: OnecatSession,
         desc: *const OnecatGemmNvfp4Desc,

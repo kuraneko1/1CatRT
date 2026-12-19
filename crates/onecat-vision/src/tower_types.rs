@@ -217,6 +217,31 @@ impl VisionLinear {
         ops_linear::gemm_fp16(sess, &desc, stream)
     }
 
+    /// `alpha = 1`, `beta = 0` GEMM with fused bias + GELU epilogue.
+    pub fn forward_gelu(
+        &self,
+        sess: &Session,
+        input: DevicePtr,
+        output: DeviceMutPtr,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let desc = OnecatGemmFp16Desc {
+            a: input.as_ptr(),
+            b: self.weight.as_ptr(),
+            bias: DevicePtr::from_opt(self.bias).as_ptr(),
+            c: output.as_mut_ptr(),
+            m,
+            n: self.out_features,
+            k: self.in_features,
+            alpha: 1.0,
+            beta: 0.0,
+            out_fp32: false,
+            accumulate_fp32: true,
+        };
+        ops_linear::gemm_fp16_gelu(sess, &desc, stream)
+    }
+
     pub(crate) fn check_dims(
         &self,
         name: &str,

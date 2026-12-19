@@ -417,6 +417,67 @@ bool test_gelu(OnecatSession sess, OnecatStream st) {
 }
 
 // ============================================================================
+// Test 3b: FP16 GEMM with fused bias + tanh-GELU epilogue
+// ============================================================================
+
+bool test_gemm_gelu(OnecatSession sess, OnecatStream st) {
+  const int M = 64, N = 64, K = 64;
+  std::mt19937 rng(3033);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<half> h_a(static_cast<size_t>(M) * K);
+  std::vector<half> h_b(static_cast<size_t>(N) * K);
+  std::vector<half> h_bias(N);
+  for (auto& v : h_a) v = f32_to_h(dist(rng));
+  for (auto& v : h_b) v = f32_to_h(dist(rng));
+  for (auto& v : h_bias) v = f32_to_h(dist(rng));
+
+  DevBuf<half> d_a(sess, h_a.size()), d_b(sess, h_b.size()),
+      d_bias(sess, h_bias.size()), d_out(sess, static_cast<size_t>(M) * N);
+  CHECK_COND(d_a.upload(h_a, st) && d_b.upload(h_b, st) &&
+                 d_bias.upload(h_bias, st),
+             "upload gemm_gelu");
+
+  for (int with_bias = 1; with_bias >= 0; --with_bias) {
+    OnecatGemmFp16Desc desc{};
+    desc.a = d_a.ptr;
+    desc.b = d_b.ptr;
+    desc.bias = with_bias ? d_bias.ptr : nullptr;
+    desc.c = d_out.ptr;
+    desc.m = M;
+    desc.n = N;
+    desc.k = K;
+    desc.alpha = 1.0f;
+    desc.beta = 0.0f;
+    desc.out_fp32 = false;
+    desc.accumulate_fp32 = true;
+    CHECK_OK(onecat_gemm_fp16_gelu(sess, &desc, st));
+    std::vector<half> h_got;
+    CHECK_COND(d_out.download(h_got, st), "download gemm_gelu");
+
+    std::vector<double> ref(static_cast<size_t>(M) * N);
+    for (int i = 0; i < M; ++i) {
+      for (int j = 0; j < N; ++j) {
+        double acc = 0.0;
+        for (int p = 0; p < K; ++p) {
+          acc += h_to_f64(h_a[static_cast<size_t>(i) * K + p]) *
+                 h_to_f64(h_b[static_cast<size_t>(j) * K + p]);
+        }
+        if (with_bias) acc += h_to_f64(h_bias[j]);
+        const double z =
+            std::sqrt(2.0 / 3.14159265358979323846) *
+            (acc + 0.044715 * acc * acc * acc);
+        ref[static_cast<size_t>(i) * N + j] = 0.5 * acc * (1.0 + std::tanh(z));
+      }
+    }
+    const ErrorMetrics em = compare_f64(ref, halves_to_f64(h_got));
+    const char* label = with_bias ? "gemm_gelu_bias" : "gemm_gelu_nobias";
+    if (!check_metrics(label, em, 0.9999, 2e-2)) return false;
+  }
+  std::printf("[PASS] gemm_fp16_gelu (bias + no-bias epilogue)\n");
+  return true;
+}
+
+// ============================================================================
 // Test 4: 2D Vision RoPE (4-Image Dynamic Grids, NeoX & Interleaved)
 // ============================================================================
 
@@ -900,6 +961,7 @@ int main() {
   ok &= test_normalize_patchify(sess, st);
   ok &= test_layernorm(sess, st);
   ok &= test_gelu(sess, st);
+  ok &= test_gemm_gelu(sess, st);
   ok &= test_rope_2d(sess, st);
   ok &= test_varlen_sdpa(sess, st);
   ok &= test_spatial_merge(sess, st);
@@ -912,6 +974,6 @@ int main() {
     std::fprintf(stderr, "test_vision FAILED with %d failure(s).\n", g_failures);
     return 1;
   }
-  std::printf("=== ALL 7 PURE-SM70 VISION KERNEL TESTS PASSED ===\n");
+  std::printf("=== ALL 8 PURE-SM70 VISION KERNEL TESTS PASSED ===\n");
   return 0;
 }

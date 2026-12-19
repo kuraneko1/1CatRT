@@ -47,6 +47,16 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
 }
 
 #[inline]
+pub fn gemm_fp16_gelu(
+    sess: &Session,
+    desc: &OnecatGemmFp16Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_gelu(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
 pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_nvfp4(sess.raw(), desc, stream) })?;
     Ok(())

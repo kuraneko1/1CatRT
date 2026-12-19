@@ -237,6 +237,40 @@ impl MuseGlimmerShapeCache {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fill_shape_row(
+    pos_emb_host: &[f32],
+    axis_cos: &[f32],
+    axis_sin: &[f32],
+    pos_grid_side: usize,
+    hidden_size: usize,
+    gh: usize,
+    gw: usize,
+    inv_freq_len: usize,
+    orig: usize,
+    dst_pos: &mut [u16],
+    cos_row: &mut [f32],
+    sin_row: &mut [f32],
+) {
+    let gy = orig / gw;
+    let gx = orig % gw;
+    interp_pos_emb_fp16(
+        pos_emb_host,
+        pos_grid_side,
+        hidden_size,
+        gh,
+        gw,
+        orig,
+        dst_pos,
+    );
+    let pw_off = (gx + 1) * inv_freq_len;
+    let ph_off = (gy + 1) * inv_freq_len;
+    cos_row[..inv_freq_len].copy_from_slice(&axis_cos[pw_off..pw_off + inv_freq_len]);
+    sin_row[..inv_freq_len].copy_from_slice(&axis_sin[pw_off..pw_off + inv_freq_len]);
+    cos_row[inv_freq_len..].copy_from_slice(&axis_cos[ph_off..ph_off + inv_freq_len]);
+    sin_row[inv_freq_len..].copy_from_slice(&axis_sin[ph_off..ph_off + inv_freq_len]);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_shape_template(
     gh: usize,
     gw: usize,
@@ -278,33 +312,80 @@ fn build_shape_template(
         inv_perm[orig] = i;
     }
     let mut pos_emb_fp16 = vec![0u16; n_tok * h];
-    let mut rope_cos = Vec::with_capacity(n_tok * inv_freq_len * 2);
-    let mut rope_sin = Vec::with_capacity(n_tok * inv_freq_len * 2);
-    for (i, &orig) in sp_perm.iter().enumerate() {
-        let gy = orig / gw;
-        let gx = orig % gw;
-        let p_off = i * h;
-        interp_pos_emb_fp16(
-            pos_emb_host,
-            pos_grid_side,
-            h,
-            gh,
-            gw,
-            orig,
-            &mut pos_emb_fp16[p_off..p_off + h],
-        );
-        let pw = (gx + 1) as f64;
-        let ph = (gy + 1) as f64;
-        for &inv_f in inv_freqs {
-            let a = pw * inv_f;
-            rope_cos.push(a.cos() as f32);
-            rope_sin.push(a.sin() as f32);
+    let rope_stride = inv_freq_len * 2;
+    let mut rope_cos = vec![0.0f32; n_tok * rope_stride];
+    let mut rope_sin = vec![0.0f32; n_tok * rope_stride];
+    // 2D RoPE only depends on integer grid positions (1..=gh, 1..=gw): precompute the
+    // trig table once per axis position instead of 2*n_tok*inv_freq_len sin/cos calls.
+    let max_axis = gh.max(gw);
+    let mut axis_cos = vec![0.0f32; (max_axis + 1) * inv_freq_len];
+    let mut axis_sin = vec![0.0f32; (max_axis + 1) * inv_freq_len];
+    for p_idx in 1..=max_axis {
+        let p = p_idx as f64;
+        let off = p_idx * inv_freq_len;
+        for (j, &inv_f) in inv_freqs.iter().enumerate() {
+            let a = p * inv_f;
+            axis_cos[off + j] = a.cos() as f32;
+            axis_sin[off + j] = a.sin() as f32;
         }
-        for &inv_f in inv_freqs {
-            let a = ph * inv_f;
-            rope_cos.push(a.cos() as f32);
-            rope_sin.push(a.sin() as f32);
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(n_tok.max(1));
+    let rows_per_chunk = n_tok.div_ceil(n_threads).max(1);
+    if n_threads <= 1 {
+        for (i, &orig) in sp_perm.iter().enumerate() {
+            let p_off = i * h;
+            let r_off = i * rope_stride;
+            fill_shape_row(
+                pos_emb_host,
+                &axis_cos,
+                &axis_sin,
+                pos_grid_side,
+                h,
+                gh,
+                gw,
+                inv_freq_len,
+                orig,
+                &mut pos_emb_fp16[p_off..p_off + h],
+                &mut rope_cos[r_off..r_off + rope_stride],
+                &mut rope_sin[r_off..r_off + rope_stride],
+            );
         }
+    } else {
+        std::thread::scope(|scope| {
+            let pe_chunks = pos_emb_fp16.chunks_mut(rows_per_chunk * h);
+            let cos_chunks = rope_cos.chunks_mut(rows_per_chunk * rope_stride);
+            let sin_chunks = rope_sin.chunks_mut(rows_per_chunk * rope_stride);
+            let perm_chunks = sp_perm.chunks(rows_per_chunk);
+            for (((pe_chunk, cos_chunk), sin_chunk), perm_chunk) in
+                pe_chunks.zip(cos_chunks).zip(sin_chunks).zip(perm_chunks)
+            {
+                let axis_cos_ref = &axis_cos;
+                let axis_sin_ref = &axis_sin;
+                scope.spawn(move || {
+                    for (local, &orig) in perm_chunk.iter().enumerate() {
+                        let p_off = local * h;
+                        let r_off = local * rope_stride;
+                        fill_shape_row(
+                            pos_emb_host,
+                            axis_cos_ref,
+                            axis_sin_ref,
+                            pos_grid_side,
+                            h,
+                            gh,
+                            gw,
+                            inv_freq_len,
+                            orig,
+                            &mut pe_chunk[p_off..p_off + h],
+                            &mut cos_chunk[r_off..r_off + rope_stride],
+                            &mut sin_chunk[r_off..r_off + rope_stride],
+                        );
+                    }
+                });
+            }
+        });
     }
     let mut gather_ids = Vec::with_capacity(n_tok);
     for oy in 0..(gh / ms) {

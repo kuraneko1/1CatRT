@@ -11,7 +11,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::vision as ops_vision;
-use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, PinnedBuf, Session};
 use onecat_vision::{MuseGlimmerVisionTower, MuseGlimmerVisionWorkspace, RgbImage};
 use onecat_weights::WeightArena;
 
@@ -35,6 +35,7 @@ pub(super) struct MuseGlimmerVisionState {
     cap_scatter_elems: usize,
     d_scatter_pos: Option<DeviceBuffer>,
     cap_scatter_pos: usize,
+    cache_host: Option<PinnedBuf<u16>>,
 }
 
 impl MuseGlimmerVisionState {
@@ -51,12 +52,24 @@ impl MuseGlimmerVisionState {
             cap_scatter_elems: 0,
             d_scatter_pos: None,
             cap_scatter_pos: 0,
+            cache_host: None,
         })
     }
 
     #[inline]
     pub(super) fn has_vision(&self) -> bool {
         self.tower.is_some()
+    }
+
+    /// Preallocates the common 896x896 (4096-patch / 1024-merged-token) ViT
+    /// workspace using the VRAM already reserved for lazy vision growth so the
+    /// first large image does not pay device allocation latency on its critical
+    /// path.
+    pub(super) fn preallocate_common_workspace(&mut self, sess: &Session) -> Result<()> {
+        if let Some(ref tower) = self.tower {
+            self.ws.ensure_capacity(sess, tower, 4096, 1024, 4, 1)?;
+        }
+        Ok(())
     }
 
     /// Stages multimodal inputs for the upcoming prefill step (zero GPU work on pure decode).
@@ -254,8 +267,14 @@ impl MuseGlimmerVisionState {
             )?;
 
             if self.cache.max_entries() > 0 {
-                let mut host_fp16 = vec![0u16; sb_tokens * text_h];
-                ops_mem::memcpy_d2h_slice_async(&mut host_fp16, out_ptr, stream)?;
+                let elems = sb_tokens * text_h;
+                if self.cache_host.as_ref().map_or(0, |b| b.len()) < elems {
+                    self.cache_host = Some(PinnedBuf::<u16>::zeroed(elems)?);
+                }
+                let Some(mut host_buf) = self.cache_host.take() else {
+                    bail!("MuseGlimmer vision cache pinned host buffer missing");
+                };
+                ops_mem::memcpy_d2h_slice_async(&mut host_buf[..elems], out_ptr, stream)?;
                 ops_mem::stream_sync(stream)?;
                 let mut off = 0usize;
                 for &i in chunk {
@@ -266,11 +285,12 @@ impl MuseGlimmerVisionState {
                             it.key,
                             it.merged_tokens,
                             text_h,
-                            host_fp16[off..off + len].to_vec(),
+                            host_buf[off..off + len].to_vec(),
                         );
                     }
                     off += len;
                 }
+                self.cache_host = Some(host_buf);
             } else if cur < miss_indices.len() {
                 ops_mem::stream_sync(stream)?;
             }

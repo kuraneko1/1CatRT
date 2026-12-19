@@ -83,7 +83,8 @@ pub struct MuseGlimmerVisionWorkspace {
 }
 
 impl MuseGlimmerVisionWorkspace {
-    fn ensure_capacity(
+    /// Ensures reusable GPU scratch capacity for at least the given batch geometry.
+    pub fn ensure_capacity(
         &mut self,
         sess: &Session,
         tower: &MuseGlimmerVisionTower,
@@ -603,18 +604,11 @@ impl MuseGlimmerVisionTower {
                 },
                 stream,
             )?;
-            blk.fc1.forward(
+            blk.fc1.forward_gelu(
                 sess,
                 DevicePtr::from_buf(d_norm),
                 DeviceMutPtr::from_buf(d_ffn),
                 n_i32,
-                0.0,
-                stream,
-            )?;
-            ops_vision::gelu_fp16(
-                DevicePtr::from_buf(d_ffn),
-                DeviceMutPtr::from_buf(d_ffn),
-                (total_patches * self.local_intermediate_size) as i64,
                 stream,
             )?;
             blk.fc2.forward_alpha(
@@ -668,33 +662,18 @@ impl MuseGlimmerVisionTower {
             stream,
         )?;
         let m_i32 = total_merged as i32;
-        let ah_elems = (total_merged * self.adapter_hidden_size) as i64;
-        self.adapter_fc1.forward(
+        self.adapter_fc1.forward_gelu(
             sess,
             DevicePtr::from_buf(d_merged),
             DeviceMutPtr::from_buf(d_pm1),
             m_i32,
-            0.0,
             stream,
         )?;
-        ops_vision::gelu_fp16(
-            DevicePtr::from_buf(d_pm1),
-            DeviceMutPtr::from_buf(d_pm1),
-            ah_elems,
-            stream,
-        )?;
-        self.adapter_fc2.forward(
+        self.adapter_fc2.forward_gelu(
             sess,
             DevicePtr::from_buf(d_pm1),
             DeviceMutPtr::from_buf(d_pm2),
             m_i32,
-            0.0,
-            stream,
-        )?;
-        ops_vision::gelu_fp16(
-            DevicePtr::from_buf(d_pm2),
-            DeviceMutPtr::from_buf(d_pm2),
-            ah_elems,
             stream,
         )?;
         self.vision_projection.forward(

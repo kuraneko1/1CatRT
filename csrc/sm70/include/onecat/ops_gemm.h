@@ -32,6 +32,13 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// FP16 GEMM with fused exact tanh-approx GELU epilogue (optionally + bias from
+// desc->bias). Requires FP16 output, beta == 0; alpha == 1 uses the cuBLASLt
+// GELU_BIAS epilogue fast path, other alpha values fall back cleanly.
+OnecatStatus onecat_gemm_fp16_gelu(OnecatSession sess,
+                                   const OnecatGemmFp16Desc* desc,
+                                   OnecatStream stream);
+
 typedef struct OnecatGemmNvfp4Desc {
   const void* input;         // [M, K] FP16
   const void* weight_codes;  // Packed NVFP4 (layout specified below)

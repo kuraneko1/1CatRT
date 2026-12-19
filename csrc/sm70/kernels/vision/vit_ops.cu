@@ -663,7 +663,8 @@ __global__ __launch_bounds__(256, 1) void vision_varlen_sdpa_hmma96_kernel(
   constexpr int32_t kQTotal8 = kBM * kQCols8;
 
   __shared__ alignas(16) __half s_q[kBM][kPadD];
-  __shared__ alignas(16) __half s_kv[kBN][kPadD];
+  __shared__ alignas(16) __half s_k[kBN][kPadD];
+  __shared__ alignas(16) __half s_v[kBN][kPadD];
   __shared__ alignas(16) __half s_p[kBM][kPStride];
 
   const int32_t q_head = static_cast<int32_t>(blockIdx.x);
@@ -720,20 +721,25 @@ __global__ __launch_bounds__(256, 1) void vision_varlen_sdpa_hmma96_kernel(
   float l_o = 0.0f;
 
   for (int32_t kv_tile = 0; kv_tile < kv_len; kv_tile += kBN) {
-    // Load K chunk (96 cols padded to 128).
+    // Load K and V chunks together (96 cols padded to 128) to avoid a second
+    // shared-memory barrier and overlap both HBM streams.
 #pragma unroll 1
-    for (int32_t g = tid; g < kBN * 16; g += 256) {
-      const int32_t r = g / 16;
-      const int32_t c8 = g - r * 16;
+    for (int32_t g = tid; g < 2 * kBN * 16; g += 256) {
+      const int32_t which = g / (kBN * 16);
+      const int32_t loc = g - which * kBN * 16;
+      const int32_t r = loc >> 4;
+      const int32_t c8 = loc & 15;
       uint4 raw = make_uint4(0u, 0u, 0u, 0u);
       if (c8 < kQCols8 && kv_tile + r < kv_len) {
         const int64_t off =
             (static_cast<int64_t>(q_start + kv_tile + r) * num_heads + q_head) *
                 kD +
             c8 * 8;
-        raw = __ldg(reinterpret_cast<const uint4*>(k + off));
+        const __half* src = which == 0 ? k : v;
+        raw = __ldg(reinterpret_cast<const uint4*>(src + off));
       }
-      __half* d = &s_kv[r][0];
+      __half* base = which == 0 ? &s_k[0][0] : &s_v[0][0];
+      __half* d = base + r * kPadD;
       *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) =
           make_uint2(raw.x, raw.y);
       *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) =
@@ -743,7 +749,7 @@ __global__ __launch_bounds__(256, 1) void vision_varlen_sdpa_hmma96_kernel(
 
     MmaTile8x32 s_acc;
     s_acc.zero();
-    qk_accumulate_chunk_dual<128, 128>(s_acc, &s_q[0][0], &s_kv[0][0],
+    qk_accumulate_chunk_dual<128, 128>(s_acc, &s_q[0][0], &s_k[0][0],
                                        q_row_smem, k_row_smem, 0);
 
     const int32_t kv0 = kv_tile + c0 + 0;
@@ -811,29 +817,8 @@ __global__ __launch_bounds__(256, 1) void vision_varlen_sdpa_hmma96_kernel(
     o_acc.scale_rows(alpha_e, alpha_o);
     __syncthreads();
 
-    // Load V chunk (96 cols padded to 128).
-#pragma unroll 1
-    for (int32_t g = tid; g < kBN * 16; g += 256) {
-      const int32_t r = g / 16;
-      const int32_t c8 = g - r * 16;
-      uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-      if (c8 < kQCols8 && kv_tile + r < kv_len) {
-        const int64_t off =
-            (static_cast<int64_t>(q_start + kv_tile + r) * num_heads + q_head) *
-                kD +
-            c8 * 8;
-        raw = __ldg(reinterpret_cast<const uint4*>(v + off));
-      }
-      __half* d = &s_kv[r][0];
-      *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) =
-          make_uint2(raw.x, raw.y);
-      *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) =
-          make_uint2(raw.z, raw.w);
-    }
-    __syncthreads();
-
     vision_pv_accumulate_3tiles(o_acc.t0, o_acc.t1, o_acc.t2,
-                                &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
+                                &s_p[q_row_smem][0], &s_v[0][0], pv_base_c4,
                                 v_k_sub);
     __syncthreads();
   }

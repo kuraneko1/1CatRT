@@ -242,6 +242,8 @@ bool test_fp16_gemm(OnecatSession sess, OnecatStream stream) {
       {8, 512, 1024, 0.75f, 0.5f, true, true, "fp16_gemm M=8 alpha/beta fp32"},
       {3, 77, 131, 1.0f, 0.0f, true, false, "fp16_gemm M=3 odd K=131"},
       {64, 512, 512, 1.0f, 0.0f, true, false, "fp16_gemm M=64 cuBLAS fp16"},
+      {128, 512, 512, 1.0f / 32.0f, 0.0f, true, false,
+       "fp16_gemm M=128 alpha=1/32 bias cuBLASLt fp16"},
       {256, 384, 512, 1.0f, 0.25f, true, true, "fp16_gemm M=256 cuBLAS fp32"},
       {16, 512, 512, 1.0f, 1.0f, false, false, "fp16_gemm M=16 beta=1.0 cuBLASLt fp16"},
       {32, 512, 768, 1.0f, 1.0f, false, false, "fp16_gemm M=32 beta=1.0 cuBLASLt fp16"},

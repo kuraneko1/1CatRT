@@ -230,7 +230,7 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
-        let vision = MuseGlimmerVisionState::from_arena(&arena, stream)?;
+        let mut vision = MuseGlimmerVisionState::from_arena(&arena, stream)?;
         // DFlash2 draft KV is speculative-only: TQ4-NC cuts its cache footprint in
         // half while target verification preserves exact output semantics. The
         // target model itself continues to use `plan.kv_codec`.
@@ -266,6 +266,7 @@ impl MuseGlimmerRank {
             plan.kv_codec,
             stream,
         )?;
+        vision.preallocate_common_workspace(sess)?;
 
         let max_kv_tokens = kv_arena.usable_blocks * block_size;
         let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
