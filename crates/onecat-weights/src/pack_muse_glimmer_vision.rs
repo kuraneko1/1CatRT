@@ -13,13 +13,16 @@ use crate::gguf_dequant::f32_to_f16;
 use crate::hf_linear::emit_fp16_tensor;
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_ops::{
-    bytes_to_f32, bytes_to_fp16, concat_rows, dequant_fp8_block_to_fp16, dequant_nvfp4_to_fp16,
-    fp8_e4m3_to_f32, read_scalar_max_f32,
+    bytes_to_f32, bytes_to_fp16, bytes_to_fp16_scaled, concat_rows, dequant_fp8_block_to_fp16,
+    dequant_nvfp4_to_fp16, fp8_e4m3_to_f32, read_scalar_max_f32,
 };
 use crate::safetensors::SafetensorsSource;
 use crate::source::{SourceDtype, WeightSource};
 
 use super::{emit_rep_fp16_all, emit_rep_raw_all};
+
+/// Downscale for the FP16-safe Muse-Glimmer Vision residual stream (see packer `emit_replicated`).
+pub const MUSE_GLIMMER_VISION_RESIDUAL_SCALE: f32 = 32.0;
 
 /// Detected Muse-Glimmer vision tower metadata in a raw Safetensors source.
 #[derive(Debug, Clone, Copy)]
@@ -68,8 +71,10 @@ pub(super) fn detect_from_config(
     };
     let num_layers = (0usize..)
         .take_while(|l| {
-            src.meta(&join(&format!("vision_tower.layers.{l}.attn.q_proj.weight")))
-                .is_some()
+            src.meta(&join(&format!(
+                "vision_tower.layers.{l}.attn.q_proj.weight"
+            )))
+            .is_some()
         })
         .count();
     if num_layers == 0 {
@@ -284,6 +289,23 @@ fn slice_cols_fp16(
     out
 }
 
+/// Emits replicated FP16 tensor bytes with a uniform scalar multiplier folded in.
+fn emit_rep_fp16_scaled(
+    writers: &mut [OnecwWriter],
+    src: &SafetensorsSource,
+    src_key: &str,
+    canon: &str,
+    scale: f32,
+) -> Result<()> {
+    let meta = src
+        .meta(src_key)
+        .ok_or_else(|| anyhow::anyhow!("missing '{src_key}'"))?;
+    let raw = src.read_tensor_vec(src_key)?;
+    let fp16 = bytes_to_fp16_scaled(meta.dtype, &raw, scale)?;
+    let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
+    emit_rep_raw_all(writers, canon, &fp16, "fp16", "row_major", shape, 1.0)
+}
+
 /// Phase 1: Emits replicated Muse-Glimmer vision tensors (patch/pos embed, norms, biases, projector).
 pub(super) fn emit_replicated(
     src: &SafetensorsSource,
@@ -314,12 +336,17 @@ pub(super) fn emit_replicated(
         ),
         "vision.position_embedding_table.weight",
     )?;
-    for rel in [
-        "ln_pre.weight",
-        "ln_pre.bias",
-        "ln_post.weight",
-        "ln_post.bias",
-    ] {
+    let residual_inv = 1.0 / MUSE_GLIMMER_VISION_RESIDUAL_SCALE;
+    for rel in ["ln_pre.weight", "ln_pre.bias"] {
+        emit_rep_fp16_scaled(
+            writers,
+            src,
+            &join_pfx(p, &format!("vision_tower.{rel}")),
+            &format!("vision.{rel}"),
+            residual_inv,
+        )?;
+    }
+    for rel in ["ln_post.weight", "ln_post.bias"] {
         emit_rep_fp16_all(
             writers,
             src,
@@ -331,19 +358,22 @@ pub(super) fn emit_replicated(
     for l in 0..plan.num_layers {
         let lp = join_pfx(p, &format!("vision_tower.layers.{l}"));
         let cp = format!("vision.layers.{l}");
-        for suffix in [
-            "norm1.weight",
-            "norm1.bias",
-            "norm2.weight",
-            "norm2.bias",
-            "attn.proj.bias",
-            "mlp.fc2.bias",
-        ] {
+        for suffix in ["norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"] {
             emit_rep_fp16_all(
                 writers,
                 src,
                 &format!("{lp}.{suffix}"),
                 &format!("{cp}.{suffix}"),
+            )?;
+        }
+        // Residual-writing biases are downscaled to match the scaled FP16 residual stream.
+        for suffix in ["attn.proj.bias", "mlp.fc2.bias"] {
+            emit_rep_fp16_scaled(
+                writers,
+                src,
+                &format!("{lp}.{suffix}"),
+                &format!("{cp}.{suffix}"),
+                residual_inv,
             )?;
         }
     }
@@ -376,8 +406,7 @@ pub(super) fn emit_replicated(
         vec![fc2_out as i64, fc2_in as i64],
         1.0,
     )?;
-    let (vp_fp16, vp_out, vp_in) =
-        read_vision_linear_fp16(src, &join_pfx(p, "vision_projection"))?;
+    let (vp_fp16, vp_out, vp_in) = read_vision_linear_fp16(src, &join_pfx(p, "vision_projection"))?;
     emit_rep_raw_all(
         writers,
         "vision.projection.weight",

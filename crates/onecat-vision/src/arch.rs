@@ -336,5 +336,23 @@ mod tests {
         );
         assert!(qwen3vl.use_mrope_3d && qwen3vl.interleaved_mrope);
         assert_eq!(qwen3vl.mrope_section, [24, 20, 20]);
+
+        // Muse-Glimmer vision adapter defaults / metadata recognition.
+        let mg_json = json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "vision_config": {"model_type": "muse_glimmer_vision", "patch_size": 14, "merge_size": 2}
+        });
+        assert_eq!(
+            VisionArch::from_config_json(&mg_json),
+            VisionArch::MuseGlimmer
+        );
+        let mg = VisionAdapterConfig::from_config_json(&mg_json, 1536);
+        assert_eq!(mg.arch, VisionArch::MuseGlimmer);
+        assert_eq!(mg.patch_size, 14);
+        assert_eq!(mg.merge_size, 2);
+        assert_eq!(mg.temporal_patch_size, 2);
+        assert_eq!(mg.max_pixels, 4096 * 28 * 28);
+        assert_eq!(mg.arch.as_str(), "muse_glimmer_vision");
     }
 }

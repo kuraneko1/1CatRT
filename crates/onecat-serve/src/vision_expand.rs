@@ -11,7 +11,7 @@ use onecat_vision::{
     MUSE_GLIMMER_MAX_IMAGE_TOKENS, PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,
     PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID, PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, RgbImage, VisionArch,
     VisionModelMetadata, fnv1a_64_image, plan_muse_glimmer_grid, plan_pixtral_grid,
-    resize_rgb_bicubic, resize_rgb_bilinear, smart_resize_grid,
+    resize_rgb_bicubic, resize_rgb_bilinear, resize_rgb_lanczos, smart_resize_grid,
 };
 
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
@@ -147,7 +147,7 @@ pub(super) fn expand_single_media_item(
         let chash = salt_content_hash(base_hash, mg.width, mg.height, gthw);
         let n_tok = mg.num_merged_tokens();
         let toff = push_vision_span(prompt_tokens, eff, n_tok);
-        let resized = resize_rgb_bicubic(&frames.remove(0), mg.height, mg.width)?;
+        let resized = resize_rgb_lanczos(&frames.remove(0), mg.height, mg.width)?;
         let mut v = VisionImageInput::new(resized, chash, toff, n_tok);
         v.grid_thw = Some(gthw);
         return Ok((v, toff, gthw));

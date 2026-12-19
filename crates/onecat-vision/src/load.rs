@@ -551,8 +551,7 @@ impl VisionModelMetadata {
                 meta.max_image_tokens = crate::muse_glimmer_vit::MUSE_GLIMMER_MAX_IMAGE_TOKENS;
                 meta.vision_start_token_id =
                     crate::muse_glimmer_vit::MUSE_GLIMMER_IMAGE_START_TOKEN_ID;
-                meta.vision_end_token_id =
-                    crate::muse_glimmer_vit::MUSE_GLIMMER_IMAGE_END_TOKEN_ID;
+                meta.vision_end_token_id = crate::muse_glimmer_vit::MUSE_GLIMMER_IMAGE_END_TOKEN_ID;
                 meta.image_token_id = tok_id("image_token_id")
                     .unwrap_or(crate::muse_glimmer_vit::MUSE_GLIMMER_IMAGE_TOKEN_ID);
                 let cell = meta.patch_size * meta.merge_size;

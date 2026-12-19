@@ -30,7 +30,7 @@ use crate::source::WeightSource;
 #[path = "pack_muse_glimmer_dflash2.rs"]
 mod dflash2;
 #[path = "pack_muse_glimmer_vision.rs"]
-mod vision;
+pub mod vision;
 
 #[cfg(test)]
 #[path = "pack_muse_glimmer_tests.rs"]
@@ -141,7 +141,6 @@ pub fn pack_muse_glimmer_to_onecw(
         has_vision = vis_plan.is_some(),
         "packing Muse-Glimmer Safetensors to .1cw in pure Rust"
     );
-
     let mut writers: Vec<OnecwWriter> = (0..tp)
         .map(|rank| {
             OnecwWriter::create(

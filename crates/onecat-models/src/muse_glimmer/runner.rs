@@ -30,6 +30,9 @@ impl ModelRunner for MuseGlimmerRank {
         self.step_io.validate_step(input)?;
         self.vision
             .stage_prefill(input.is_pure_decode, &input.vision_inputs)?;
+        if let Some(ref mut df) = self.dflash2 {
+            df.invalidate_bt_cache();
+        }
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -39,6 +42,9 @@ impl ModelRunner for MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        if let Some(ref mut df) = self.dflash2 {
+            df.invalidate_bt_cache();
+        }
         self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.shared.kv_arena.dummy_block,
@@ -57,6 +63,9 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
+        if let Some(ref mut df) = self.dflash2 {
+            df.invalidate_bt_cache();
+        }
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
