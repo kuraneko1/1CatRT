@@ -128,10 +128,13 @@ impl SharedDFlash2Engine {
     ) -> Result<Self> {
         if !matches!(
             host.kv_codec,
-            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+            KvCodecKind::Fp16
+                | KvCodecKind::Fp8E4m3
+                | KvCodecKind::Int8PerTokenHead
+                | KvCodecKind::Tq4Nc
         ) {
             bail!(
-                "SharedDFlash2Engine supports fp16, fp8_e4m3, or int8_per_token_head KV codec (got {})",
+                "SharedDFlash2Engine supports fp16, fp8_e4m3, int8_per_token_head, or tq4_nc KV codec (got {})",
                 host.kv_codec.as_str()
             );
         }
@@ -281,15 +284,24 @@ impl SharedDFlash2Engine {
         }
 
         let rope_theta = meta.rope_theta.unwrap_or(host.rope_theta);
-        let df_cos_sin = sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?;
-        ops_attn::rope_init_fp64_cache(
-            DeviceMutPtr::from_buf(&df_cos_sin),
-            host.max_pos as i32,
-            df_head_dim,
-            rope_theta,
-            1.0,
-            stream,
-        )?;
+        let shared_rope = host
+            .shared_cos_sin_cache
+            .filter(|p| !p.is_null())
+            .filter(|_| (rope_theta - host.rope_theta).abs() <= 1e-6);
+        let (df_cos_sin_ptr, df_cos_sin_owned) = if let Some(shared) = shared_rope {
+            (shared, None)
+        } else {
+            let owned = sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?;
+            ops_attn::rope_init_fp64_cache(
+                DeviceMutPtr::from_buf(&owned),
+                host.max_pos as i32,
+                df_head_dim,
+                rope_theta,
+                1.0,
+                stream,
+            )?;
+            (DevicePtr::from_buf(&owned), Some(owned))
+        };
 
         let (df_kv_bytes, df_scale_off, df_scale_bytes) = df_kv_buffer_layout(
             host.total_kv_blocks,
@@ -381,7 +393,6 @@ impl SharedDFlash2Engine {
 
         let bt_cap = df_max_batch * host.max_blocks_per_seq_cap.max(1);
         let kv_codec = host.kv_codec.to_ffi();
-        let max_step_tokens = host.max_step_tokens;
         let dummy_kv_block = host.dummy_kv_block;
         let shared = Arc::new(DFlash2Shared {
             host,
@@ -409,7 +420,8 @@ impl SharedDFlash2Engine {
             hidden_norm: DevicePtr::from_raw(hidden_norm),
             final_norm: DevicePtr::from_raw(df_final_norm),
             layers: df_layers,
-            cos_sin_cache: df_cos_sin,
+            cos_sin_cache: df_cos_sin_ptr,
+            _cos_sin_owned: df_cos_sin_owned,
             k_caches: df_k_caches,
             v_caches: df_v_caches,
             df_kv_bytes,
@@ -470,8 +482,8 @@ impl SharedDFlash2Engine {
             d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
             d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_q: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
-            d_draft_k: sess.alloc_buffer(max_step_tokens * df_kv_dim * 2)?,
-            d_draft_v: sess.alloc_buffer(max_step_tokens * df_kv_dim * 2)?,
+            d_draft_k: sess.alloc_buffer(ctx_chunk_cap.max(max_df_toks) * df_kv_dim * 2)?,
+            d_draft_v: sess.alloc_buffer(ctx_chunk_cap.max(max_df_toks) * df_kv_dim * 2)?,
             d_draft_attn_out: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
             d_draft_gate_up: sess.alloc_buffer(max_df_toks * 2 * (df_inter_local as usize) * 2)?,
             d_draft_mlp_mid: sess.alloc_buffer(max_df_toks * (df_inter_local as usize) * 2)?,

@@ -6121,11 +6121,16 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   CHECK_OK(onecat_qsa_sparse_attention(sess, &qs_tq4, st));
   ok &= check_vs_oracle("qsa_sparse_1split_513", 0, 1, kT, false, 0.9999, 5e-3f);
 
-  // C. Negative fail-closed tests: head_dim=128 & invalid codec discriminant must fail cleanly!
+  // C. Negative fail-closed tests: unsupported head_dim & invalid codec discriminant must fail cleanly!
   OnecatPagedAttnDesc bad_pa = pa_tq4;
   bad_pa.head_dim = 128;
+  bad_pa.max_q_len = 16;
   CHECK_TRUE(onecat_paged_attention(sess, &bad_pa, st) == ONECAT_ERR_UNSUPPORTED,
-             "TQ4-NC paged_attention must reject head_dim=128");
+             "TQ4-NC paged_attention must reject head_dim=128 max_q_len>8");
+  OnecatPagedAttnDesc bad_pa64 = pa_tq4;
+  bad_pa64.head_dim = 64;
+  CHECK_TRUE(onecat_paged_attention(sess, &bad_pa64, st) == ONECAT_ERR_UNSUPPORTED,
+             "TQ4-NC paged_attention must reject head_dim=64");
   OnecatQsaSparseAttnDesc bad_qs = qs_tq4;
   bad_qs.head_dim = 128;
   CHECK_TRUE(onecat_qsa_sparse_attention(sess, &bad_qs, st) == ONECAT_ERR_UNSUPPORTED,

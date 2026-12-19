@@ -18,7 +18,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session, device_query};
 use onecat_plan::{
-    AccelerationProfile, CommAccelPolicy, ModelConfig, SM70ExecutionPlan, VramBudget,
+    AccelerationProfile, CommAccelPolicy, KvCodecKind, ModelConfig, SM70ExecutionPlan, VramBudget,
 };
 use onecat_weights::{
     MuseGlimmerPackMeta, WeightArena, muse_glimmer_padded_vocab, parse_muse_glimmer_meta,
@@ -231,6 +231,16 @@ impl MuseGlimmerRank {
         )?;
 
         let vision = MuseGlimmerVisionState::from_arena(&arena, stream)?;
+        // DFlash2 draft KV is speculative-only: TQ4-NC cuts its cache footprint in
+        // half while target verification preserves exact output semantics. The
+        // target model itself continues to use `plan.kv_codec`.
+        let draft_kv_codec = df_meta.as_ref().map_or(plan.kv_codec, |dm| {
+            if dm.head_dim > 0 && dm.head_dim % 8 == 0 {
+                KvCodecKind::Tq4Nc
+            } else {
+                plan.kv_codec
+            }
+        });
         let total_kv_blocks = budget_shared_kv_blocks(
             sess,
             &arena,
@@ -244,6 +254,7 @@ impl MuseGlimmerRank {
             df_max_batch,
             max_step_tokens,
             vision.has_vision(),
+            draft_kv_codec,
         )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
@@ -288,9 +299,10 @@ impl MuseGlimmerRank {
                     rms_eps: meta.rms_norm_eps,
                     gemma_rms_norm: false,
                     rope_theta: meta.rope_theta,
+                    shared_cos_sin_cache: Some(DevicePtr::from_buf(&cos_sin_cache)),
                     tp_size: tp,
                     rank,
-                    kv_codec: plan.kv_codec,
+                    kv_codec: draft_kv_codec,
                     block_size: block_size as i32,
                     total_kv_blocks,
                     max_pos,
@@ -497,6 +509,7 @@ fn budget_shared_kv_blocks(
     df_max_batch: usize,
     max_step_tokens: usize,
     has_vision: bool,
+    draft_kv_codec: KvCodecKind,
 ) -> Result<usize> {
     let main_data =
         (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
@@ -508,7 +521,7 @@ fn budget_shared_kv_blocks(
     let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
     let (df_per_blk, df_scratch) = match df_meta {
         Some(dm) => (
-            dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
+            dm.kv_bytes_per_block(tp, block_size, draft_kv_codec),
             dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens),
         ),
         None => (0, 0),
@@ -608,14 +621,17 @@ mod tests {
     use super::muse_glimmer_spec_widths_for_bucket;
 
     #[test]
-    fn bucket_widths_scale_7_4_3_across_concurrency() {
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 1), vec![7, 4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 2), vec![7, 4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 4), vec![7, 4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 8), vec![4, 2, 1]);
+    fn bucket_widths_scale_7_3_across_concurrency() {
+        assert_eq!(
+            muse_glimmer_spec_widths_for_bucket(7, 1),
+            vec![7, 4, 3, 2, 1]
+        );
+        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 2), vec![3, 2, 1]);
+        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 4), vec![3, 2, 1]);
+        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 8), vec![3, 2, 1]);
         assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 16), vec![3, 2, 1]);
         assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 32), vec![3, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(4, 1), vec![4, 2, 1]);
+        assert_eq!(muse_glimmer_spec_widths_for_bucket(4, 1), vec![4, 3, 2, 1]);
         assert_eq!(muse_glimmer_spec_widths_for_bucket(4, 16), vec![3, 2, 1]);
         assert_eq!(muse_glimmer_spec_widths_for_bucket(2, 16), vec![2, 1]);
         assert!(muse_glimmer_spec_widths_for_bucket(0, 1).is_empty());

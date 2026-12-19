@@ -501,6 +501,7 @@ impl Qwen35DenseRank {
                 rms_eps: model_cfg.rms_norm_eps,
                 gemma_rms_norm: model_cfg.gemma_rms_norm,
                 rope_theta: model_cfg.rope_theta,
+                shared_cos_sin_cache: None,
                 tp_size,
                 rank,
                 kv_codec: plan.kv_codec,

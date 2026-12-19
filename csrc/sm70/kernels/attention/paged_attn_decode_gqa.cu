@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Attention: Grouped GQA HMMA884 Split-K Decode/Verify
-// (head_dim = 64, 128; FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
+// (head_dim = 64, 128; FP16 / INT8 / FP8 / TQ4 KV). Zero getenv, lmem == 0.
 
 #include "paged_attn_common.cuh"
 
@@ -249,6 +249,9 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
           } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
             ks = __ldg(k_scales + sh) * 256.0f;
             vs = __ldg(v_scales + sh) * 256.0f;
+          } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+            ks = __ldg(k_scales + sh);
+            vs = __ldg(v_scales + sh);
           }
         }
       }
@@ -645,6 +648,9 @@ OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
           desc, gate, gate_applied, cu_stream);
     case ONECAT_KV_FP8_E4M3:
       return launch_paged_gqa_decode_codec<ONECAT_KV_FP8_E4M3>(
+          desc, gate, gate_applied, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      return launch_paged_gqa_decode_codec<ONECAT_KV_TQ4_NC>(
           desc, gate, gate_applied, cu_stream);
     default:
       onecat::detail::set_last_error(

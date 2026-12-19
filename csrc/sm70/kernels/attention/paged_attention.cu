@@ -1194,13 +1194,19 @@ OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
   bool gate_applied = (gate == nullptr);
   OnecatStatus st = ONECAT_OK;
   if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
-    if (desc->head_dim != 256) {
+    if (desc->head_dim == 256) {
+      st = dispatch_paged_attn_dim_codec<256, kCodec>(sess, desc, gate,
+                                                      gate_applied, cu_stream);
+    } else if (desc->head_dim == 128 && desc->max_q_len <= 8) {
+      // Draft-model D=128 decode/verify (e.g. DFlash2 TQ4 draft KV).
+      st = dispatch_paged_attn_dim_codec<128, kCodec>(sess, desc, gate,
+                                                      gate_applied, cu_stream);
+    } else {
       onecat::detail::set_last_error(
-          "onecat_paged_attention: ONECAT_KV_TQ4_NC requires head_dim==256");
+          "onecat_paged_attention: ONECAT_KV_TQ4_NC requires head_dim==256 or "
+          "head_dim==128 with max_q_len<=8");
       return ONECAT_ERR_UNSUPPORTED;
     }
-    st = dispatch_paged_attn_dim_codec<256, kCodec>(sess, desc, gate,
-                                                    gate_applied, cu_stream);
   } else {
     switch (desc->head_dim) {
       case 64:

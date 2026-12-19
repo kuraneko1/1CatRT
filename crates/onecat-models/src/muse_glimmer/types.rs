@@ -12,9 +12,9 @@ use crate::blocks::PagedKvArena;
 
 /// Returns concurrency-aware Track B (`--spec-dynamic`) speculative draft widths (sorted
 /// descending) for a given decode batch bucket:
-///   - `C <= 4`: `K = 7` (with `[7, 4, 2, 1]` adaptive fallback tiers)
-///   - `C <= 8`: `K = 4` (with `[4, 2, 1]`)
-///   - `C >= 16`: `K = 3` (with `[3, 2, 1]`, benchmarkable against `K = 2`)
+///   - `C = 1`: `K = 7` (with `[7, 4, 3, 2, 1]` adaptive fallback tiers)
+///   - `C >= 2`: `K <= 3` (with `[3, 2, 1]`; K=3 wins at concurrency because verify
+///     and all-reduce latency scale with K while accepted tokens saturate)
 ///
 /// Track A (`--no-spec-dynamic`) bypasses this in `rank_worker_init` and runs fixed `[max_k]`.
 #[inline]
@@ -23,8 +23,7 @@ pub fn muse_glimmer_spec_widths_for_bucket(max_k: usize, bucket_size: usize) -> 
         return Vec::new();
     }
     let cap = match bucket_size {
-        0..=4 => max_k,
-        5..=8 => max_k.min(4),
+        0..=1 => max_k,
         _ => max_k.min(3),
     };
     match cap {
@@ -32,10 +31,10 @@ pub fn muse_glimmer_spec_widths_for_bucket(max_k: usize, bucket_size: usize) -> 
         1 => vec![1],
         2 => vec![2, 1],
         3 => vec![3, 2, 1],
-        4 => vec![4, 2, 1],
-        5 => vec![5, 3, 1],
-        6 => vec![6, 3, 1],
-        7 => vec![7, 4, 2, 1],
+        4 => vec![4, 3, 2, 1],
+        5 => vec![5, 3, 2, 1],
+        6 => vec![6, 3, 2, 1],
+        7 => vec![7, 4, 3, 2, 1],
         k => vec![k, (k / 2).max(1), 1],
     }
 }

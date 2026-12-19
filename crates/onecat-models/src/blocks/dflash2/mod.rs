@@ -162,7 +162,7 @@ impl DFlash2Meta {
         // Aux taps (full step) + chunked aux concat / ctx_hidden staging
         let chunk_cap = max_step_tokens.clamp(1, DFLASH2_MAIN_CTX_CHUNK_CAP);
         let tap_bytes = (n_taps * max_step_tokens + (n_taps + 1) * chunk_cap) * h * 2;
-        let kv_tmp_bytes = max_step_tokens * kv_dim_local * 4
+        let kv_tmp_bytes = chunk_cap.max(max_df_toks) * kv_dim_local * 4
             + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
         let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
 
@@ -200,6 +200,9 @@ pub struct DFlash2HostConfig {
     /// Host target norm convention (informational; DFlash2 draft model always uses standard Qwen3 RMSNorm).
     pub gemma_rms_norm: bool,
     pub rope_theta: f64,
+    /// Optional already-initialized FP32 RoPE cos/sin table (`max_pos × head_dim × 4`)
+    /// compatible with the draft model (same theta, head_dim, max_pos, scaling=1.0).
+    pub shared_cos_sin_cache: Option<DevicePtr>,
     pub tp_size: usize,
     pub rank: usize,
     pub kv_codec: KvCodecKind,
@@ -306,7 +309,8 @@ pub struct DFlash2Shared {
     pub final_norm: DevicePtr,
     pub layers: Vec<DFlash2LayerWeights>,
 
-    pub cos_sin_cache: DeviceBuffer,
+    pub cos_sin_cache: DevicePtr,
+    pub(super) _cos_sin_owned: Option<DeviceBuffer>,
     pub k_caches: Vec<DeviceBuffer>,
     pub v_caches: Vec<DeviceBuffer>,
     pub df_kv_bytes: usize,
