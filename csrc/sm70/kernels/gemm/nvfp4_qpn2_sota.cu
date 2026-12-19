@@ -1236,9 +1236,15 @@ OnecatStatus launch_nvfp4_qpn2_sota(
   // (a) Gated Gate+Up+SiLU*Mul for M = 9..128
   if (fuse_silu_mul) {
     if (m > 40) {
-      // M = 41..128 (e.g. C=16 MTP-4 M=80, C=16 DFlash2-7 M=128):
-      // Multi-CTA row-tiling (`grid.x = ceil(m/32)`) keeps CTAs sharing the
-      // same weight tile (`blockIdx.y`) adjacent in wave order for L2 reuse.
+      // M = 41..128: choose RowTiles=3 for M<=48 to avoid padding to 64 rows.
+      if (m <= 48) {
+        const dim3 grid24((m + 23) / 24, n_tiles);
+        nvfp4_qpn2_pair_batch_sm70_kernel<8, 3, true, 2>
+            <<<grid24, 256, 0, stream>>>(codes, scales, packed_in, output,
+                                         out_k16, n_out, k, m, global_scale);
+        return check_kernel_launch(
+            "nvfp4_qpn2_pair_batch_sm70_kernel(gated_m48)");
+      }
       const dim3 grid32((m + 31) >> 5, n_tiles);
       nvfp4_qpn2_pair_batch_sm70_kernel<8, 4, true, 2>
           <<<grid32, 256, 0, stream>>>(codes, scales, packed_in, output,
@@ -1280,6 +1286,30 @@ OnecatStatus launch_nvfp4_qpn2_sota(
   const int pairs = (n_out + 63) >> 6;
   const bool can_split16 = ((groups_k16 % 16) == 0);
   if (m > 40) {
+    if (m <= 64 && k >= 4096 && can_split16 && pairs <= 128) {
+      const int grid_x = (m + 31) >> 5;
+      const dim3 grid_p(grid_x, pairs);
+      nvfp4_qpn2_pair_batch_sm70_kernel<16, 4, false, 1>
+          <<<grid_p, 512, 0, stream>>>(codes, scales, packed_in, output,
+                                       nullptr, n_out, k, m, global_scale);
+      return check_kernel_launch("nvfp4_qpn2_pair_batch_sm70_kernel(m64_s16)");
+    }
+    if (m <= 48) {
+      const int grid_x = (m + 23) / 24;
+      const dim3 grid_p(grid_x, pairs);
+      nvfp4_qpn2_pair_batch_sm70_kernel<8, 3, false, 2>
+          <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
+                                       nullptr, n_out, k, m, global_scale);
+      return check_kernel_launch("nvfp4_qpn2_pair_batch_sm70_kernel(m48_r3)");
+    }
+    if (m <= 64) {
+      const int grid_x = (m + 31) >> 5;
+      const dim3 grid_p(grid_x, pairs);
+      nvfp4_qpn2_pair_batch_sm70_kernel<8, 4, false, 2>
+          <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
+                                       nullptr, n_out, k, m, global_scale);
+      return check_kernel_launch("nvfp4_qpn2_pair_batch_sm70_kernel(m64_r4)");
+    }
     const int grid_x = (m + 31) >> 5;
     const dim3 grid_p(grid_x, pairs);
     if (can_split16 && pairs * grid_x < 120) {
@@ -1302,35 +1332,17 @@ OnecatStatus launch_nvfp4_qpn2_sota(
   if (pairs >= 60) {
     const dim3 grid_p(1, pairs);
     if (m <= 16) {
-      if (can_split16) {
-        nvfp4_qpn2_pair_batch_sm70_kernel<16, 2, false, 1>
-            <<<grid_p, 512, 0, stream>>>(codes, scales, packed_in, output,
-                                         nullptr, n_out, k, m, global_scale);
-      } else {
-        nvfp4_qpn2_pair_batch_sm70_kernel<8, 2, false, 2>
-            <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
-                                         nullptr, n_out, k, m, global_scale);
-      }
+      nvfp4_qpn2_pair_batch_sm70_kernel<8, 2, false, 2>
+          <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
+                                       nullptr, n_out, k, m, global_scale);
     } else if (m <= 24) {
-      if (can_split16) {
-        nvfp4_qpn2_pair_batch_sm70_kernel<16, 3, false, 1>
-            <<<grid_p, 512, 0, stream>>>(codes, scales, packed_in, output,
-                                         nullptr, n_out, k, m, global_scale);
-      } else {
-        nvfp4_qpn2_pair_batch_sm70_kernel<8, 3, false, 2>
-            <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
-                                         nullptr, n_out, k, m, global_scale);
-      }
+      nvfp4_qpn2_pair_batch_sm70_kernel<8, 3, false, 2>
+          <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
+                                       nullptr, n_out, k, m, global_scale);
     } else {
-      if (can_split16) {
-        nvfp4_qpn2_pair_batch_sm70_kernel<16, 4, false, 1>
-            <<<grid_p, 512, 0, stream>>>(codes, scales, packed_in, output,
-                                         nullptr, n_out, k, m, global_scale);
-      } else {
-        nvfp4_qpn2_pair_batch_sm70_kernel<8, 4, false, 2>
-            <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
-                                         nullptr, n_out, k, m, global_scale);
-      }
+      nvfp4_qpn2_pair_batch_sm70_kernel<8, 4, false, 2>
+          <<<grid_p, 256, 0, stream>>>(codes, scales, packed_in, output,
+                                       nullptr, n_out, k, m, global_scale);
     }
     return check_kernel_launch("nvfp4_qpn2_pair_batch_sm70_kernel");
   }
