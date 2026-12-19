@@ -155,9 +155,9 @@ pub fn resolve_or_prepare_pack_dir_with_options(
             if cfg_text.contains("MuseGlimmerForConditionalGeneration")
                 || cfg_text.contains("\"muse_glimmer\"")
             {
-                // v2: Muse-Glimmer vision pack stores the residual-scaled ln_pre /
-                // proj.bias / fc2.bias layout required by the FP16-safe vision tower.
-                "auto_v2_st_mgv2"
+                // v3: Muse-Glimmer vision tower is stored full-replicated (no TP
+                // sharding) plus residual-scaled ln_pre / proj.bias / fc2.bias.
+                "auto_v2_st_mgv3"
             } else {
                 "auto_v2_st"
             }

@@ -230,7 +230,7 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
-        let vision = MuseGlimmerVisionState::from_arena(&arena, tp, rank, stream)?;
+        let vision = MuseGlimmerVisionState::from_arena(&arena, stream)?;
         let total_kv_blocks = budget_shared_kv_blocks(
             sess,
             &arena,

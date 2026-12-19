@@ -233,9 +233,6 @@ pub fn pack_muse_glimmer_to_onecw(
                 };
                 scope.spawn(move || -> Result<()> {
                     emit_rank_layers_and_head(writer, src_ref, spec_ref, ctx)?;
-                    if let Some(vp) = vis_plan {
-                        vision::emit_sharded(writer, src_ref, vp, rank, tp)?;
-                    }
                     Ok(())
                 })
             })

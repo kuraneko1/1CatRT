@@ -31,7 +31,7 @@ pub use crate::muse_glimmer_preprocess::{
     MUSE_GLIMMER_NORM_EPS, MUSE_GLIMMER_NUM_HEADS, MUSE_GLIMMER_PATCH_SIZE,
     MUSE_GLIMMER_ROPE_THETA, MUSE_GLIMMER_SPARSE_FACTOR, MuseGlimmerGrid, plan_muse_glimmer_grid,
 };
-use crate::muse_glimmer_preprocess::{f16_to_f32, prepare_host_inputs};
+use crate::muse_glimmer_preprocess::{MuseGlimmerShapeCache, f16_to_f32, prepare_host_inputs};
 
 /// Inverse downscale applied to residual-writing ViT GEMM outputs so the packed
 /// `proj.bias` / `fc2.bias` (pre-scaled in `.1cw`) and the outer residual stream stay
@@ -79,6 +79,7 @@ pub struct MuseGlimmerVisionWorkspace {
     d_proj_mid1: Option<DeviceBuffer>,
     d_proj_mid2: Option<DeviceBuffer>,
     d_proj_out: Option<DeviceBuffer>,
+    pub(super) shape_cache: MuseGlimmerShapeCache,
 }
 
 impl MuseGlimmerVisionWorkspace {
@@ -346,6 +347,7 @@ impl MuseGlimmerVisionTower {
             self.pos_grid_side,
             &self.pos_emb_host,
             MUSE_GLIMMER_ROPE_THETA,
+            &mut ws.shape_cache,
         )?;
         let total_patches = prep.total_patches;
         let total_merged = prep.total_merged;

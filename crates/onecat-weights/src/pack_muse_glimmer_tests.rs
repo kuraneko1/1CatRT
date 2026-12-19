@@ -653,58 +653,46 @@ fn packs_muse_glimmer_vision_tensors_metadata_and_tp_sharding() {
             );
         }
 
-        // Position table replicated and per-rank visual sharding shapes.
+        // Position table and full (unsharded) vision tower tensors are replicated on every rank.
         assert_eq!(
             f0.tensor("vision.position_embedding_table.weight")
                 .unwrap()
                 .shape,
             vec![16, 32]
         );
-        let local_h = (32 / tp) as i64;
-        let local_inter = (64 / tp) as i64;
         assert_eq!(
             f0.tensor("vision.layers.0.attn.qkv.weight").unwrap().shape,
-            vec![3 * local_h, 32]
+            vec![96, 32]
         );
         assert_eq!(
             f0.tensor("vision.layers.0.attn.qkv.bias").unwrap().shape,
-            vec![3 * local_h]
+            vec![96]
         );
         assert_eq!(
             f0.tensor("vision.layers.0.attn.proj.weight").unwrap().shape,
-            vec![32, local_h]
+            vec![32, 32]
         );
         assert_eq!(
             f0.tensor("vision.layers.0.mlp.fc1.weight").unwrap().shape,
-            vec![local_inter, 32]
+            vec![64, 32]
         );
         assert_eq!(
             f0.tensor("vision.layers.0.mlp.fc2.weight").unwrap().shape,
-            vec![32, local_inter]
+            vec![32, 64]
         );
         assert_eq!(
             f0.tensor("vision.layers.1.mlp.fc1.bias").unwrap().shape,
-            vec![local_inter]
+            vec![64]
         );
-        // Replicated projector tensors exist on every rank.
         assert_eq!(
             f0.tensor("vision.projection.weight").unwrap().shape,
             vec![96, 48]
         );
         if tp > 1 {
             let f1 = OnecwFile::open(&out.0.join("rank1.1cw")).unwrap();
-            assert!(
-                f1.tensor("vision.position_embedding_table.weight")
-                    .is_some()
-            );
-            assert_eq!(
-                f1.tensor("vision.layers.0.attn.proj.weight").unwrap().shape,
-                vec![32, 16]
-            );
-            assert_eq!(
-                f1.tensor("vision.layers.0.attn.qkv.weight").unwrap().shape,
-                vec![48, 32]
-            );
+            let f1_meta = f1.tensor("vision.layers.0.attn.qkv.weight").unwrap();
+            assert_eq!(f1_meta.shape, vec![96, 32]);
+            assert!(f1_meta.replicated);
         }
     }
 }

@@ -203,6 +203,132 @@ pub(crate) fn interp_pos_emb_fp16(
     }
 }
 
+/// Shape-dependent host preprocessing shared across images/requests of the same grid.
+struct MuseGlimmerShapeTemplate {
+    gh: usize,
+    gw: usize,
+    sp_perm: Vec<usize>,
+    win_lens: Vec<usize>,
+    pos_emb_fp16: Vec<u16>,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
+    gather_ids: Vec<i32>,
+}
+
+/// Small LRU cache of grid-shape host preprocessing tables.
+#[derive(Default)]
+pub(crate) struct MuseGlimmerShapeCache {
+    entries: Vec<MuseGlimmerShapeTemplate>,
+}
+
+impl MuseGlimmerShapeCache {
+    const MAX_ENTRIES: usize = 4;
+
+    fn find(&self, gh: usize, gw: usize) -> Option<usize> {
+        self.entries.iter().position(|t| t.gh == gh && t.gw == gw)
+    }
+
+    fn insert(&mut self, tpl: MuseGlimmerShapeTemplate) {
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(tpl);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shape_template(
+    gh: usize,
+    gw: usize,
+    merge_size: usize,
+    hidden_size: usize,
+    win: usize,
+    inv_freqs: &[f64],
+    pos_emb_host: &[f32],
+    pos_grid_side: usize,
+) -> MuseGlimmerShapeTemplate {
+    let ms = merge_size;
+    let h = hidden_size;
+    let inv_freq_len = inv_freqs.len();
+    let n_tok = gh * gw;
+    let nwin_h = gh.div_ceil(win);
+    let nwin_w = gw.div_ceil(win);
+    let mut sp_perm = Vec::with_capacity(n_tok);
+    let mut win_lens = Vec::new();
+    for wy in 0..nwin_h {
+        for wx in 0..nwin_w {
+            let mut cnt = 0usize;
+            for hh in 0..win {
+                for ww in 0..win {
+                    let gy = wy * win + hh;
+                    let gx = wx * win + ww;
+                    if gy < gh && gx < gw {
+                        sp_perm.push(gy * gw + gx);
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                win_lens.push(cnt);
+            }
+        }
+    }
+    let mut inv_perm = vec![0usize; n_tok];
+    for (i, &orig) in sp_perm.iter().enumerate() {
+        inv_perm[orig] = i;
+    }
+    let mut pos_emb_fp16 = vec![0u16; n_tok * h];
+    let mut rope_cos = Vec::with_capacity(n_tok * inv_freq_len * 2);
+    let mut rope_sin = Vec::with_capacity(n_tok * inv_freq_len * 2);
+    for (i, &orig) in sp_perm.iter().enumerate() {
+        let gy = orig / gw;
+        let gx = orig % gw;
+        let p_off = i * h;
+        interp_pos_emb_fp16(
+            pos_emb_host,
+            pos_grid_side,
+            h,
+            gh,
+            gw,
+            orig,
+            &mut pos_emb_fp16[p_off..p_off + h],
+        );
+        let pw = (gx + 1) as f64;
+        let ph = (gy + 1) as f64;
+        for &inv_f in inv_freqs {
+            let a = pw * inv_f;
+            rope_cos.push(a.cos() as f32);
+            rope_sin.push(a.sin() as f32);
+        }
+        for &inv_f in inv_freqs {
+            let a = ph * inv_f;
+            rope_cos.push(a.cos() as f32);
+            rope_sin.push(a.sin() as f32);
+        }
+    }
+    let mut gather_ids = Vec::with_capacity(n_tok);
+    for oy in 0..(gh / ms) {
+        for ox in 0..(gw / ms) {
+            for ry in 0..ms {
+                for rx in 0..ms {
+                    let orig = (oy * ms + ry) * gw + (ox * ms + rx);
+                    gather_ids.push(inv_perm[orig] as i32);
+                }
+            }
+        }
+    }
+    MuseGlimmerShapeTemplate {
+        gh,
+        gw,
+        sp_perm,
+        win_lens,
+        pos_emb_fp16,
+        rope_cos,
+        rope_sin,
+        gather_ids,
+    }
+}
+
 /// Host-prepared patch/attention buffers for one ViT sub-batch.
 pub(crate) struct MuseGlimmerHostPrep {
     pub(crate) total_patches: usize,
@@ -227,6 +353,7 @@ pub(crate) fn prepare_host_inputs(
     pos_grid_side: usize,
     pos_emb_host: &[f32],
     rope_theta: f64,
+    cache: &mut MuseGlimmerShapeCache,
 ) -> Result<MuseGlimmerHostPrep> {
     if images.is_empty() {
         bail!("MuseGlimmerVisionTower::encode_images called with empty image slice");
@@ -262,7 +389,7 @@ pub(crate) fn prepare_host_inputs(
     }
 
     let mut raw_rgb = Vec::with_capacity(total_patches * patch_bytes);
-    let mut pos_emb_fp16 = vec![0u16; total_patches * h];
+    let mut pos_emb_fp16 = Vec::with_capacity(total_patches * h);
     let mut rope_cos = Vec::with_capacity(total_patches * half_hd);
     let mut rope_sin = Vec::with_capacity(total_patches * half_hd);
     let mut cu_win: Vec<i32> = vec![0];
@@ -274,78 +401,43 @@ pub(crate) fn prepare_host_inputs(
         let gh = img.height / ps;
         let gw = img.width / ps;
         let n_tok = gh * gw;
-        let nwin_h = gh.div_ceil(win);
-        let nwin_w = gw.div_ceil(win);
-
-        let mut sp_perm = Vec::with_capacity(n_tok);
-        for wy in 0..nwin_h {
-            for wx in 0..nwin_w {
-                let mut cnt = 0usize;
-                for hh in 0..win {
-                    for ww in 0..win {
-                        let gy = wy * win + hh;
-                        let gx = wx * win + ww;
-                        if gy < gh && gx < gw {
-                            sp_perm.push(gy * gw + gx);
-                            cnt += 1;
-                        }
-                    }
-                }
-                if cnt > 0 {
-                    let last = *cu_win.last().unwrap_or(&0);
-                    cu_win.push(last + cnt as i32);
-                }
-            }
-        }
-        let last_full = *cu_full.last().unwrap_or(&0);
-        cu_full.push(last_full + n_tok as i32);
-
-        let mut inv_perm = vec![0usize; n_tok];
-        for (i, &orig) in sp_perm.iter().enumerate() {
-            inv_perm[orig] = i;
+        let tpl_idx = if let Some(idx) = cache.find(gh, gw) {
+            idx
+        } else {
+            cache.insert(build_shape_template(
+                gh,
+                gw,
+                ms,
+                h,
+                win,
+                &inv_freqs,
+                pos_emb_host,
+                pos_grid_side,
+            ));
+            cache
+                .find(gh, gw)
+                .ok_or_else(|| anyhow::anyhow!("shape template cache insert failed"))?
+        };
+        let tpl = &cache.entries[tpl_idx];
+        for &orig in &tpl.sp_perm {
             let gy = orig / gw;
             let gx = orig % gw;
-            // Pack RGB pixels of patch (gy, gx)
             for py in 0..ps {
                 let row_start = ((gy * ps + py) * img.width + gx * ps) * 3;
                 raw_rgb.extend_from_slice(&img.data[row_start..row_start + ps * 3]);
             }
-            // Interpolated pos_emb in sp_perm order
-            let p_off = (patch_base + i) * h;
-            interp_pos_emb_fp16(
-                pos_emb_host,
-                pos_grid_side,
-                h,
-                gh,
-                gw,
-                orig,
-                &mut pos_emb_fp16[p_off..p_off + h],
-            );
-            // 2D RoPE (1-indexed W first half, H second half)
-            let pw = (gx + 1) as f64;
-            let ph = (gy + 1) as f64;
-            for &inv_f in &inv_freqs {
-                let a = pw * inv_f;
-                rope_cos.push(a.cos() as f32);
-                rope_sin.push(a.sin() as f32);
-            }
-            for &inv_f in &inv_freqs {
-                let a = ph * inv_f;
-                rope_cos.push(a.cos() as f32);
-                rope_sin.push(a.sin() as f32);
-            }
         }
-        // Combined inv_perm + 2x2 pixel-shuffle gather indices
-        for oy in 0..(gh / ms) {
-            for ox in 0..(gw / ms) {
-                for ry in 0..ms {
-                    for rx in 0..ms {
-                        let orig = (oy * ms + ry) * gw + (ox * ms + rx);
-                        gather_ids.push((patch_base + inv_perm[orig]) as i32);
-                    }
-                }
-            }
+        pos_emb_fp16.extend_from_slice(&tpl.pos_emb_fp16);
+        rope_cos.extend_from_slice(&tpl.rope_cos);
+        rope_sin.extend_from_slice(&tpl.rope_sin);
+        for &len in &tpl.win_lens {
+            let last = *cu_win.last().unwrap_or(&0);
+            cu_win.push(last + len as i32);
         }
+        let last_full = *cu_full.last().unwrap_or(&0);
+        cu_full.push(last_full + n_tok as i32);
+        let base_i32 = patch_base as i32;
+        gather_ids.extend(tpl.gather_ids.iter().map(|&v| v + base_i32));
         patch_base += n_tok;
     }
 
@@ -462,9 +554,17 @@ mod tests {
         let (ps, ms, hidden) = (2usize, 2usize, 64usize);
         let side = 4usize;
         let pos = table_pos_emb(side, hidden);
-        let prep =
-            prepare_host_inputs(&[&img], ps, ms, hidden, side, &pos, MUSE_GLIMMER_ROPE_THETA)
-                .unwrap();
+        let prep = prepare_host_inputs(
+            &[&img],
+            ps,
+            ms,
+            hidden,
+            side,
+            &pos,
+            MUSE_GLIMMER_ROPE_THETA,
+            &mut MuseGlimmerShapeCache::default(),
+        )
+        .unwrap();
         assert_eq!(prep.total_patches, 32);
         assert_eq!(prep.total_merged, 8);
         assert_eq!(prep.num_windows, 2);
@@ -513,6 +613,7 @@ mod tests {
             side,
             &pos,
             MUSE_GLIMMER_ROPE_THETA,
+            &mut MuseGlimmerShapeCache::default(),
         )
         .unwrap();
         assert_eq!(prep.total_patches, 16 + 8);
@@ -533,7 +634,19 @@ mod tests {
     fn host_prep_rejects_indivisible_image() {
         let img = gradient_image(6, 6);
         let pos = table_pos_emb(4, 64);
-        assert!(prepare_host_inputs(&[&img], 2, 2, 64, 4, &pos, MUSE_GLIMMER_ROPE_THETA,).is_err());
+        assert!(
+            prepare_host_inputs(
+                &[&img],
+                2,
+                2,
+                64,
+                4,
+                &pos,
+                MUSE_GLIMMER_ROPE_THETA,
+                &mut MuseGlimmerShapeCache::default(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

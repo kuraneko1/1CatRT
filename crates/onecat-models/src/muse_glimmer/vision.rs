@@ -37,13 +37,10 @@ pub(super) struct MuseGlimmerVisionState {
 }
 
 impl MuseGlimmerVisionState {
-    pub(super) fn from_arena(
-        arena: &WeightArena,
-        tp_size: usize,
-        rank: usize,
-        stream: OnecatStream,
-    ) -> Result<Self> {
-        let tower = MuseGlimmerVisionTower::from_arena(arena, tp_size, rank, stream)?;
+    pub(super) fn from_arena(arena: &WeightArena, stream: OnecatStream) -> Result<Self> {
+        // Vision weights are packed full-replicated, so each rank encodes the tiny
+        // ViT independently at TP=1 with zero per-layer TP all-reduces.
+        let tower = MuseGlimmerVisionTower::from_arena(arena, 1, 0, stream)?;
         Ok(Self {
             tower,
             ws: MuseGlimmerVisionWorkspace::default(),

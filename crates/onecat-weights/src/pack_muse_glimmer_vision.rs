@@ -10,7 +10,6 @@
 use anyhow::{Result, bail};
 
 use crate::gguf_dequant::f32_to_f16;
-use crate::hf_linear::emit_fp16_tensor;
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_ops::{
     bytes_to_f32, bytes_to_fp16, bytes_to_fp16_scaled, concat_rows, dequant_fp8_block_to_fp16,
@@ -269,24 +268,13 @@ fn permute_adapter_fc1_cols_fp16(
     Ok(dst)
 }
 
-fn slice_rows_fp16(buf: &[u8], cols: usize, row_start: usize, row_count: usize) -> Vec<u8> {
-    let row_bytes = cols * 2;
-    buf[row_start * row_bytes..(row_start + row_count) * row_bytes].to_vec()
-}
-
-fn slice_cols_fp16(
-    buf: &[u8],
-    rows: usize,
-    cols: usize,
-    col_start: usize,
-    col_count: usize,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows * col_count * 2);
-    for r in 0..rows {
-        let base = (r * cols + col_start) * 2;
-        out.extend_from_slice(&buf[base..base + col_count * 2]);
-    }
-    out
+/// Reads an FP16 bias vector from safetensors (BF16/F16/F32 -> FP16).
+fn read_bias_fp16(src: &SafetensorsSource, key: &str) -> Result<Vec<u8>> {
+    let meta = src
+        .meta(key)
+        .ok_or_else(|| anyhow::anyhow!("missing '{key}'"))?;
+    let raw = src.read_tensor_vec(key)?;
+    bytes_to_fp16(meta.dtype, &raw)
 }
 
 /// Emits replicated FP16 tensor bytes with a uniform scalar multiplier folded in.
@@ -306,13 +294,20 @@ fn emit_rep_fp16_scaled(
     emit_rep_raw_all(writers, canon, &fp16, "fp16", "row_major", shape, 1.0)
 }
 
-/// Phase 1: Emits replicated Muse-Glimmer vision tensors (patch/pos embed, norms, biases, projector).
+/// Emits the full Muse-Glimmer vision tower replicated on every rank.
+///
+/// The vision tower is intentionally not TP-sharded: a TP2 shard would require
+/// two all-reduces per ViT layer (100 per image) over PCIe-host-mapped LL comm,
+/// which dominated the vision encode latency. Replicating the full tiny ViT
+/// weights lets each rank encode independently with zero collectives.
 pub(super) fn emit_replicated(
     src: &SafetensorsSource,
     plan: MuseGlimmerVisionPlan,
     writers: &mut [OnecwWriter],
 ) -> Result<()> {
     let p = plan.prefix;
+    let h = plan.hidden_size;
+    let inter = plan.intermediate_size;
     let (pe_fp16, pe_out, pe_in) = fold_static_patch_embedding(
         src,
         &join_pfx(p, "vision_tower.patch_embedder.patch_embedding.weight"),
@@ -376,6 +371,86 @@ pub(super) fn emit_replicated(
                 residual_inv,
             )?;
         }
+
+        // Full (unsharded) QKV [3*h, h] + bias [3*h].
+        let mut qkv_w_parts = Vec::with_capacity(3);
+        let mut qkv_b_parts = Vec::with_capacity(3);
+        for proj in ["q_proj", "k_proj", "v_proj"] {
+            let (w, rows, cols) = read_vision_linear_fp16(src, &format!("{lp}.attn.{proj}"))?;
+            if rows != h || cols != h {
+                bail!("{lp}.attn.{proj} shape [{rows},{cols}] != [{h},{h}]");
+            }
+            qkv_w_parts.push(w);
+            qkv_b_parts.push(read_bias_fp16(src, &format!("{lp}.attn.{proj}.bias"))?);
+        }
+        let w_refs: Vec<&[u8]> = qkv_w_parts.iter().map(Vec::as_slice).collect();
+        let b_refs: Vec<&[u8]> = qkv_b_parts.iter().map(Vec::as_slice).collect();
+        emit_rep_raw_all(
+            writers,
+            &format!("{cp}.attn.qkv.weight"),
+            &concat_rows(&w_refs),
+            "fp16",
+            "row_major",
+            vec![(3 * h) as i64, h as i64],
+            1.0,
+        )?;
+        emit_rep_raw_all(
+            writers,
+            &format!("{cp}.attn.qkv.bias"),
+            &concat_rows(&b_refs),
+            "fp16",
+            "row_major",
+            vec![(3 * h) as i64],
+            1.0,
+        )?;
+
+        let (proj_w, pr, pc) = read_vision_linear_fp16(src, &format!("{lp}.attn.proj"))?;
+        if pr != h || pc != h {
+            bail!("{lp}.attn.proj shape [{pr},{pc}] != [{h},{h}]");
+        }
+        emit_rep_raw_all(
+            writers,
+            &format!("{cp}.attn.proj.weight"),
+            &proj_w,
+            "fp16",
+            "row_major",
+            vec![h as i64, h as i64],
+            1.0,
+        )?;
+
+        let (fc1_w, fr, fc) = read_vision_linear_fp16(src, &format!("{lp}.mlp.fc1"))?;
+        if fr != inter || fc != h {
+            bail!("{lp}.mlp.fc1 shape [{fr},{fc}] != [{inter},{h}]");
+        }
+        emit_rep_raw_all(
+            writers,
+            &format!("{cp}.mlp.fc1.weight"),
+            &fc1_w,
+            "fp16",
+            "row_major",
+            vec![inter as i64, h as i64],
+            1.0,
+        )?;
+        emit_rep_fp16_all(
+            writers,
+            src,
+            &format!("{lp}.mlp.fc1.bias"),
+            &format!("{cp}.mlp.fc1.bias"),
+        )?;
+
+        let (fc2_w, r2, c2) = read_vision_linear_fp16(src, &format!("{lp}.mlp.fc2"))?;
+        if r2 != h || c2 != inter {
+            bail!("{lp}.mlp.fc2 shape [{r2},{c2}] != [{h},{inter}]");
+        }
+        emit_rep_raw_all(
+            writers,
+            &format!("{cp}.mlp.fc2.weight"),
+            &fc2_w,
+            "fp16",
+            "row_major",
+            vec![h as i64, inter as i64],
+            1.0,
+        )?;
     }
 
     // Adapter fc1 (column-permuted for pixel-shuffle), fc2, and LLM vision_projection.
@@ -416,108 +491,4 @@ pub(super) fn emit_replicated(
         vec![vp_out as i64, vp_in as i64],
         1.0,
     )
-}
-
-/// Phase 2: Emits TP-sharded 50-layer Muse-Glimmer ViT weights for one rank.
-pub(super) fn emit_sharded(
-    writer: &mut OnecwWriter,
-    src: &SafetensorsSource,
-    plan: MuseGlimmerVisionPlan,
-    rank: usize,
-    tp: usize,
-) -> Result<()> {
-    let p = plan.prefix;
-    let h = plan.hidden_size;
-    let inter = plan.intermediate_size;
-    if !h.is_multiple_of(tp) || !inter.is_multiple_of(tp) {
-        bail!("Muse-Glimmer vision hidden={h} / inter={inter} not divisible by tp={tp}");
-    }
-    let local_h = h / tp;
-    let local_inter = inter / tp;
-    let h_off = rank * local_h;
-    let inter_off = rank * local_inter;
-
-    for l in 0..plan.num_layers {
-        let lp = join_pfx(p, &format!("vision_tower.layers.{l}"));
-        let cp = format!("vision.layers.{l}");
-
-        // Fused column-sharded QKV weight [3 * local_h, h] + bias [3 * local_h].
-        let mut qkv_w_parts = Vec::with_capacity(3);
-        let mut qkv_b_parts = Vec::with_capacity(3);
-        for proj in ["q_proj", "k_proj", "v_proj"] {
-            let (w, rows, cols) = read_vision_linear_fp16(src, &format!("{lp}.attn.{proj}"))?;
-            if rows != h || cols != h {
-                bail!("{lp}.attn.{proj} shape [{rows},{cols}] != [{h},{h}]");
-            }
-            qkv_w_parts.push(slice_rows_fp16(&w, h, h_off, local_h));
-            let b_key = format!("{lp}.attn.{proj}.bias");
-            let b_meta = src
-                .meta(&b_key)
-                .ok_or_else(|| anyhow::anyhow!("missing '{b_key}'"))?;
-            let b_fp16 = bytes_to_fp16(b_meta.dtype, &src.read_tensor_vec(&b_key)?)?;
-            qkv_b_parts.push(b_fp16[h_off * 2..(h_off + local_h) * 2].to_vec());
-        }
-        let w_refs: Vec<&[u8]> = qkv_w_parts.iter().map(Vec::as_slice).collect();
-        let b_refs: Vec<&[u8]> = qkv_b_parts.iter().map(Vec::as_slice).collect();
-        emit_fp16_tensor(
-            writer,
-            format!("{cp}.attn.qkv.weight"),
-            &concat_rows(&w_refs),
-            vec![(3 * local_h) as i64, h as i64],
-        )?;
-        emit_fp16_tensor(
-            writer,
-            format!("{cp}.attn.qkv.bias"),
-            &concat_rows(&b_refs),
-            vec![(3 * local_h) as i64],
-        )?;
-
-        // Row-sharded attn.proj [h, local_h].
-        let (proj_w, pr, pc) = read_vision_linear_fp16(src, &format!("{lp}.attn.proj"))?;
-        if pr != h || pc != h {
-            bail!("{lp}.attn.proj shape [{pr},{pc}] != [{h},{h}]");
-        }
-        emit_fp16_tensor(
-            writer,
-            format!("{cp}.attn.proj.weight"),
-            &slice_cols_fp16(&proj_w, h, h, h_off, local_h),
-            vec![h as i64, local_h as i64],
-        )?;
-
-        // Column-sharded mlp.fc1 [local_inter, h] + bias [local_inter].
-        let (fc1_w, fr, fc) = read_vision_linear_fp16(src, &format!("{lp}.mlp.fc1"))?;
-        if fr != inter || fc != h {
-            bail!("{lp}.mlp.fc1 shape [{fr},{fc}] != [{inter},{h}]");
-        }
-        emit_fp16_tensor(
-            writer,
-            format!("{cp}.mlp.fc1.weight"),
-            &slice_rows_fp16(&fc1_w, h, inter_off, local_inter),
-            vec![local_inter as i64, h as i64],
-        )?;
-        let fc1_b_key = format!("{lp}.mlp.fc1.bias");
-        let fc1_b_meta = src
-            .meta(&fc1_b_key)
-            .ok_or_else(|| anyhow::anyhow!("missing '{fc1_b_key}'"))?;
-        let fc1_b_fp16 = bytes_to_fp16(fc1_b_meta.dtype, &src.read_tensor_vec(&fc1_b_key)?)?;
-        emit_fp16_tensor(
-            writer,
-            format!("{cp}.mlp.fc1.bias"),
-            &fc1_b_fp16[inter_off * 2..(inter_off + local_inter) * 2],
-            vec![local_inter as i64],
-        )?;
-
-        // Row-sharded mlp.fc2 [h, local_inter].
-        let (fc2_w, r2, c2) = read_vision_linear_fp16(src, &format!("{lp}.mlp.fc2"))?;
-        if r2 != h || c2 != inter {
-            bail!("{lp}.mlp.fc2 shape [{r2},{c2}] != [{h},{inter}]");
-        }
-        emit_fp16_tensor(
-            writer,
-            format!("{cp}.mlp.fc2.weight"),
-            &slice_cols_fp16(&fc2_w, h, inter, inter_off, local_inter),
-            vec![h as i64, local_inter as i64],
-        )?;
-    }
-    Ok(())
 }
