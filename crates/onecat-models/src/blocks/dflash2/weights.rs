@@ -309,10 +309,12 @@ impl SharedDFlash2Engine {
         for _ in 0..target_layer_ids.len() {
             d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
         }
-        let d_aux_cat = sess.alloc_buffer(
-            host.max_step_tokens * target_layer_ids.len() * (df_hidden as usize) * 2,
-        )?;
-        let d_ctx_hidden = sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?;
+        let ctx_chunk_cap = host
+            .max_step_tokens
+            .clamp(1, super::DFLASH2_MAIN_CTX_CHUNK_CAP);
+        let d_aux_cat =
+            sess.alloc_buffer(ctx_chunk_cap * target_layer_ids.len() * (df_hidden as usize) * 2)?;
+        let d_ctx_hidden = sess.alloc_buffer(ctx_chunk_cap * (df_hidden as usize) * 2)?;
 
         let k1 = df_steps + 1;
         let max_df_toks = df_max_batch * k1;
@@ -451,6 +453,7 @@ impl SharedDFlash2Engine {
             d_aux_cat,
             d_ctx_hidden,
             d_ctx_kv_all,
+            ctx_chunk_cap,
             meta_slot_elems,
             d_df_meta_slab: sess.alloc_zeroed(5 * meta_slot_elems * 4, stream)?,
             h_df_meta_slab,

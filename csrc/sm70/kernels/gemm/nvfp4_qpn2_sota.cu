@@ -10,6 +10,7 @@ namespace {
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::dequant_e2m1x8_qpn2;
+using onecat::sm70::nvfp4_detail::dequant_e2m1x8_qpn2_prmt;
 using onecat::sm70::fp8_e4m3_to_f32;
 using onecat::sm70::fp8_e4m3_to_half2_dup;
 using onecat::sm70::fp8_e4m3_to_half2_pow7_dup;
@@ -512,7 +513,7 @@ __global__ __launch_bounds__(
   MmaAcc8 acc0, acc1;
   acc0.zero();
   acc1.zero();
-  qpn2_hmma_kloop_m8<TileCols, kKUnroll>(code_ptr, scale_ptr, a_ptr, per_warp,
+  qpn2_hmma_kloop_m8<TileCols, kKUnroll, true>(code_ptr, scale_ptr, a_ptr, per_warp,
                                          acc0, acc1);
 
   if constexpr (SingleRow) {
@@ -648,7 +649,7 @@ __global__ __launch_bounds__(16 * TileCols, 64 / TileCols)
   MmaAcc8 acc0, acc1;
   acc0.zero();
   acc1.zero();
-  qpn2_hmma_kloop_m8<TileCols, 2>(code_ptr, scale_ptr, a_ptr, per_warp, acc0,
+  qpn2_hmma_kloop_m8<TileCols, 2, true>(code_ptr, scale_ptr, a_ptr, per_warp, acc0,
                                   acc1);
 
   if constexpr (SingleRow) {
@@ -844,27 +845,39 @@ __global__ __launch_bounds__(Split * 32, MinBlocks)
     u3.zero();
   }
 
+  uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
+  uint8_t sc_raw0 = 0u, sc_raw1 = 0u;
+  if (g_begin < g_end) {
+    q0 = __ldcs(c0_base + static_cast<size_t>(g_begin) * 32);
+    sc_raw0 = __ldg(s0_base + static_cast<size_t>(g_begin) * 32);
+    q1 = __ldcs(c1_base + static_cast<size_t>(g_begin) * 32);
+    sc_raw1 = __ldg(s1_base + static_cast<size_t>(g_begin) * 32);
+  }
 #pragma unroll 1
   for (int group = g_begin; group < g_end; ++group) {
-    const uint2 q0 = __ldcs(c0_base + static_cast<size_t>(group) * 32);
-    const half2 sc0 = fp8_e4m3_to_half2_pow7_dup(
-        __ldg(s0_base + static_cast<size_t>(group) * 32));
-    const uint2 q1 = __ldcs(c1_base + static_cast<size_t>(group) * 32);
-    const half2 sc1 = fp8_e4m3_to_half2_pow7_dup(
-        __ldg(s1_base + static_cast<size_t>(group) * 32));
+    uint2 nq0 = make_uint2(0u, 0u), nq1 = make_uint2(0u, 0u);
+    uint8_t nsc_raw0 = 0u, nsc_raw1 = 0u;
+    if (group + 1 < g_end) {
+      nq0 = __ldcs(c0_base + static_cast<size_t>(group + 1) * 32);
+      nsc_raw0 = __ldg(s0_base + static_cast<size_t>(group + 1) * 32);
+      nq1 = __ldcs(c1_base + static_cast<size_t>(group + 1) * 32);
+      nsc_raw1 = __ldg(s1_base + static_cast<size_t>(group + 1) * 32);
+    }
+    const half2 sc0 = fp8_e4m3_to_half2_pow7_dup(sc_raw0);
+    const half2 sc1 = fp8_e4m3_to_half2_pow7_dup(sc_raw1);
 
     half2 w0, w1, w2, w3;
-    dequant_e2m1x8_qpn2<true>(q0.x, sc0, w0, w1, w2, w3);
+    dequant_e2m1x8_qpn2_prmt(q0.x, sc0, w0, w1, w2, w3);
     const uint32_t g_b0 = pack_h2_u32(w0), g_b1 = pack_h2_u32(w1);
     const uint32_t g_b2 = pack_h2_u32(w2), g_b3 = pack_h2_u32(w3);
-    dequant_e2m1x8_qpn2<true>(q0.y, sc0, w0, w1, w2, w3);
+    dequant_e2m1x8_qpn2_prmt(q0.y, sc0, w0, w1, w2, w3);
     const uint32_t g_b4 = pack_h2_u32(w0), g_b5 = pack_h2_u32(w1);
     const uint32_t g_b6 = pack_h2_u32(w2), g_b7 = pack_h2_u32(w3);
 
-    dequant_e2m1x8_qpn2<true>(q1.x, sc1, w0, w1, w2, w3);
+    dequant_e2m1x8_qpn2_prmt(q1.x, sc1, w0, w1, w2, w3);
     const uint32_t u_b0 = pack_h2_u32(w0), u_b1 = pack_h2_u32(w1);
     const uint32_t u_b2 = pack_h2_u32(w2), u_b3 = pack_h2_u32(w3);
-    dequant_e2m1x8_qpn2<true>(q1.y, sc1, w0, w1, w2, w3);
+    dequant_e2m1x8_qpn2_prmt(q1.y, sc1, w0, w1, w2, w3);
     const uint32_t u_b4 = pack_h2_u32(w0), u_b5 = pack_h2_u32(w1);
     const uint32_t u_b6 = pack_h2_u32(w2), u_b7 = pack_h2_u32(w3);
 
@@ -888,6 +901,10 @@ __global__ __launch_bounds__(Split * 32, MinBlocks)
     mma_pair(g1, u1, sr1);
     if constexpr (RowTiles >= 3) mma_pair(g2, u2, sr2);
     if constexpr (RowTiles >= 4) mma_pair(g3, u3, sr3);
+    q0 = nq0;
+    q1 = nq1;
+    sc_raw0 = nsc_raw0;
+    sc_raw1 = nsc_raw1;
   }
 
   const float gs_eff = global_scale * 128.0f;
@@ -1166,10 +1183,12 @@ OnecatStatus launch_nvfp4_qpn2_sota(
   }
 
   // --------------------------------------------------------------------------
-  // Path 2a: M = 41..512 (Unified Single-Pass SMEM-Staged Volta HMMA884)
-  //   Eliminates 3-4x HBM2 weight re-reads & pack_k16 overhead on C=8/16/32!
+  // Path 2a: M = 257..512 (Unified Single-Pass SMEM-Staged Volta HMMA884)
+  //   M = 41..256 uses the K16-packed paired/cooperative batch path below
+  //   (avoids dense_tiled split-K partials and keeps CTAs sharing weight tiles
+  //   adjacent in L2 for C=8/16/32 speculative decode).
   // --------------------------------------------------------------------------
-  if (m > 40) {
+  if (m > 256) {
     if (m <= 512 && a_fp16 != nullptr &&
         ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) && (k % 64) == 0) {
       onecat::sm70::dense_detail::MultiWeightPod mw{};

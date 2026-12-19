@@ -21,8 +21,9 @@ use crate::blocks::vision_bridge::{VisionCacheKey, VisionEmbedCache};
 /// Max merged visual tokens per ViT GPU sub-batch.
 const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 4096;
 
-/// VRAM safety reserve for lazy `MuseGlimmerVisionWorkspace` growth (384 MiB).
-pub(super) const MUSE_GLIMMER_VISION_SCRATCH_RESERVE_BYTES: usize = 384 * 1024 * 1024;
+/// VRAM safety reserve for lazy `MuseGlimmerVisionWorkspace` growth (256 MiB; covers
+/// the common 896x896 / 4096-patch workspace ~250 MiB and leaves lazy headroom).
+pub(super) const MUSE_GLIMMER_VISION_SCRATCH_RESERVE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Rank-local Muse-Glimmer Vision state owned by `MuseGlimmerRank`.
 pub(super) struct MuseGlimmerVisionState {

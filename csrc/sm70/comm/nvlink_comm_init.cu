@@ -1165,8 +1165,51 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
               : "not detected");
     }
   }
+  // PCIe host-mapped path can still use GPU peer-copy writes (without native
+  // P2P atomics) for a large-message VRAM mirror optimization. Probe/enable
+  // peer access independently of the NVLink full-mesh decision.
+  bool p2p_mirror_ready = false;
+  if (host_mapped && world_size == 2) {
+    bool can_all = true;
+    for (int32_t i = 0; i < world_size && can_all; ++i) {
+      for (int32_t j = 0; j < world_size; ++j) {
+        if (i == j) continue;
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, dev_ids[i], dev_ids[j]) !=
+                cudaSuccess ||
+            can == 0) {
+          (void)cudaGetLastError();
+          can_all = false;
+          break;
+        }
+      }
+    }
+    if (can_all) {
+      for (int32_t i = 0; i < world_size && can_all; ++i) {
+        onecat::detail::ScopedDevice sd(dev_ids[i]);
+        if (sd.err != cudaSuccess) {
+          (void)cudaGetLastError();
+          can_all = false;
+          break;
+        }
+        for (int32_t j = 0; j < world_size; ++j) {
+          if (i == j) continue;
+          cudaError_t perr = cudaDeviceEnablePeerAccess(dev_ids[j], 0);
+          if (perr == cudaErrorPeerAccessAlreadyEnabled) {
+            (void)cudaGetLastError();
+          } else if (perr != cudaSuccess) {
+            (void)cudaGetLastError();
+            can_all = false;
+            break;
+          }
+        }
+      }
+    }
+    p2p_mirror_ready = can_all;
+  }
   group->all_p2p = all_p2p;
   group->host_mapped = host_mapped;
+  group->p2p_mirror_ready = p2p_mirror_ready;
 
   // Allocate per-rank staging buffers, sentinel-push buffers, device barrier
   // flags (kMaxBarrierBlocks * kMaxP2PRanks per slot for parallel push-flag
@@ -1241,6 +1284,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
           &group->fallback_ready_ev[s][r], cudaEventDisableTiming));
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&group->fallback_done_ev[s][r],
                                                  cudaEventDisableTiming));
+    }
+    if (p2p_mirror_ready) {
+      ONECAT_CUDA_CHECK(
+          cudaMalloc(&group->p2p_mirror[r], onecat::comm::kP2PMirrorBytes));
     }
     ONECAT_CUDA_CHECK(cudaMalloc(&group->local_gen[r], sizeof(uint32_t)));
     ONECAT_CUDA_CHECK(cudaMemset(group->local_gen[r], 0, sizeof(uint32_t)));
@@ -1324,6 +1371,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     for (int32_t p = 0; p < world_size; ++p) {
       OnecatStatus st = map_ptr(group->top1x_buf[p], host_tbl.top1x_buf[p]);
       if (st != ONECAT_OK) return st;
+    }
+    for (int32_t p = 0; p < world_size; ++p) {
+      host_tbl.p2p_mirror[p] = group->p2p_mirror[p];
     }
     host_tbl.local_gen = group->local_gen[r];
     host_tbl.done_counter = group->done_counter[r];

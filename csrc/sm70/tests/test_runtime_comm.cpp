@@ -757,7 +757,7 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
   // --- 8b. NVLink P2P AllReduce FP16 (small 1-shot, medium 1-shot, large
   // chunked, odd tail) ---
   {
-    const std::vector<size_t> test_counts = {4096, 65536, 300007, 524288};
+    const std::vector<size_t> test_counts = {4096, 65536, 300007, 524288, 2500000};
     for (size_t count : test_counts) {
       const size_t nbytes = count * sizeof(uint16_t);
       std::vector<void*> d_in(static_cast<size_t>(W), nullptr);

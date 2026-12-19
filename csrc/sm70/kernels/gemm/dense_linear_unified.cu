@@ -557,7 +557,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
         if (st == ONECAT_OK) return launch_ba_tail(sess, desc, stream);
         if (st != ONECAT_ERR_UNSUPPORTED) return st;
       }
-      if (num_w == 1 && num_o == 1 && m <= 40 && (k % 128) == 0 &&
+      if (num_w == 1 && num_o == 1 && m <= 256 && (k % 128) == 0 &&
           (total_out_n % 32) == 0) {
         OnecatStatus st = launch_nvfp4_qpn2_sota(
             static_cast<const uint8_t*>(mw.codes[0]),

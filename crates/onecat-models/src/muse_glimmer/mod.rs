@@ -183,7 +183,7 @@ impl MuseGlimmerRank {
                 vocab_offset: lm_offset,
                 sharded: lm_sharded,
                 max_logit_rows,
-                max_full_logit_rows: max_logit_rows,
+                max_full_logit_rows: max_batch,
                 max_last_hidden_rows: max_logit_rows,
                 alloc_packed_argmax: true,
                 alloc_verify_tokens: 0,

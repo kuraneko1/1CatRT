@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P AllReduce (1-Shot & RS+AG) & AllGather (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
+#include "comm/nvlink_pcie_allreduce.cuh"
 
 namespace onecat::comm {
 
@@ -1186,6 +1187,35 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
+  // Large-message PCIe peer-copy VRAM mirror fast path: only one outbound
+  // PCIe stream per rank (peer push) and local HBM reduction, versus the
+  // host-mapped RS+AG path's PCIe reads+writes. Keep small/medium messages on
+  // the lower-latency host-mapped one-shot/RS+AG paths.
+  if (g.host_mapped && g.p2p_mirror_ready && W == 2 && ptrs_vec16 &&
+      (count & 7u) == 0u && total_bytes >= (4u << 20)) {
+    const size_t mirror_elems = onecat::comm::kP2PMirrorBytes / sizeof(__half);
+    const size_t slice_elems = std::min<size_t>(count, mirror_elems);
+    const int blocks = choose_ar_blocks(slice_elems, 8);
+    launch_p2p_allreduce_device_mirror_fp16(
+        tbl, send_buf, recv_buf, count, self, blocks, cu_stream);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    return ONECAT_OK;
+  }
+
+  // Host-mapped TP2 single-barrier peer-read fast path (<= 256 KiB aligned):
+  // 2N PCIe bytes/rank vs 3N for the generic one-shot. Fewer blocks (step 64)
+  // reduce per-block host-mapped flag contention; tuned on PCIe x8 TP2.
+  if (g.host_mapped && W == 2 && ptrs_vec16 &&
+      (count & 7u) == 0u && total_bytes <= (256u << 10) &&
+      dtype == ONECAT_DTYPE_FP16) {
+    const size_t slice_elems = count;
+    const int blocks = choose_ar_blocks(slice_elems, 64);
+    launch_p2p_allreduce_host_peer_fp16(
+        tbl, send_buf, recv_buf, count, self, blocks, cu_stream);
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    return ONECAT_OK;
+  }
+
   if (count <= kOneShotMaxElems) {
     if (dtype == ONECAT_DTYPE_FP16) {
       const int blocks = choose_ar_blocks(count, ptrs_vec16 ? 8 : 1);
@@ -1221,7 +1251,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     const size_t max_chunk = kStageSlotBytes / sizeof(__half);
     const size_t slice_elems =
         std::min<size_t>(count, max_chunk) / static_cast<size_t>(W);
-    const int blocks = choose_ar_blocks(slice_elems, ptrs_vec16 ? 8 : 1);
+    // Host-mapped PCIe cuts per-block flag barrier contention at step 64;
+    // keep the original 8 for NVLink full-mesh P2P bandwidth saturation.
+    const int block_elems =
+        ptrs_vec16 ? (g.host_mapped ? 64 : 8) : 1;
+    const int blocks = choose_ar_blocks(slice_elems, block_elems);
     if (ptrs_vec16) {
       dispatch_rs_ag_fp16<true>(W, blocks, cu_stream, tbl,
                                 static_cast<const __half*>(send_buf),
@@ -1352,6 +1386,7 @@ void preload_comm_allreduce_module(int world_size) {
     touch.template operator()<2>();
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allreduce_kernel<2, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allreduce_kernel<2, false>);
+    preload_pcie_host_allreduce_kernels();
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allgather_fp_kernel<2, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allgather_fp_kernel<2, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_allgather_ll_kernel<2>);

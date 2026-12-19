@@ -322,7 +322,7 @@ fn project_qkvg(
     } else {
         DevicePtr::null()
     };
-    if num_tokens <= 512 {
+    if num_tokens <= 256 {
         let ws = [&l.qkvg_proj];
         let outs = [
             (DeviceMutPtr::from_buf(&sc.d_q), q_dim),
@@ -396,7 +396,7 @@ fn project_swiglu_mlp(
     } else {
         DevicePtr::null()
     };
-    if num_tokens <= 512 {
+    if num_tokens <= 256 {
         let ws = [&l.mlp_gate_up_proj];
         let outs = [(DeviceMutPtr::from_buf(&sc.d_mlp_mid), inter_local)];
         let (ran, wrote_k16) = try_forward_dense_linear_ex(
@@ -483,7 +483,7 @@ fn forward_row_parallel_dp(
             return Ok(true);
         }
     }
-    if num_tokens <= 512 {
+    if num_tokens <= 256 {
         let ws = [w];
         let outs = [(out_fp16, hidden_size)];
         let (ran_ex, _) = try_forward_dense_linear_ex(

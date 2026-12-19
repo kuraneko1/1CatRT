@@ -90,6 +90,11 @@ pub fn df_kv_bytes_per_block(
     df_num_layers * 2 * (data_per_block + scale_per_block)
 }
 
+/// Main-path DFlash2 context-KV staging chunk cap. `d_aux_cat`/`d_ctx_hidden`
+/// are allocated for this many rows and sub-chunked by `populate_context_kv`
+/// (512..1024 keeps prefill staging under ~100 MiB while bounding launch overhead).
+pub const DFLASH2_MAIN_CTX_CHUNK_CAP: usize = 1024;
+
 /// Parsed DFlash2 architectural metadata loaded from `dflash2.meta` (or legacy `dflash2.config_meta`).
 #[derive(Debug, Clone)]
 pub struct DFlash2Meta {
@@ -154,8 +159,9 @@ impl DFlash2Meta {
         let q_dim_local = (self.num_attention_heads / tp).max(1) * (self.head_dim as usize);
         let kv_dim_local = (self.num_key_value_heads / tp).max(1) * (self.head_dim as usize);
 
-        // Aux taps + aux concat + ctx_hidden + ctx_kv_all + draft activations
-        let tap_bytes = (n_taps * 2 + 1) * max_step_tokens * h * 2;
+        // Aux taps (full step) + chunked aux concat / ctx_hidden staging
+        let chunk_cap = max_step_tokens.clamp(1, DFLASH2_MAIN_CTX_CHUNK_CAP);
+        let tap_bytes = (n_taps * max_step_tokens + (n_taps + 1) * chunk_cap) * h * 2;
         let kv_tmp_bytes = max_step_tokens * kv_dim_local * 4
             + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
         let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
@@ -384,6 +390,7 @@ pub struct SharedDFlash2Engine {
     pub d_aux_cat: DeviceBuffer,
     pub d_ctx_hidden: DeviceBuffer,
     pub d_ctx_kv_all: DeviceBuffer,
+    pub ctx_chunk_cap: usize,
 
     // Coalesced single-DMA i32 metadata slabs (5 draft slots & 13 verify slots, 256B-aligned)
     pub meta_slot_elems: usize,
@@ -448,7 +455,7 @@ impl SharedDFlash2Engine {
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
-            ctx_chunk_cap: self.shared.host.max_step_tokens.max(1),
+            ctx_chunk_cap: self.ctx_chunk_cap.max(1),
             allow_global_bss: true,
         }
     }
